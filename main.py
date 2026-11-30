@@ -3,6 +3,7 @@ import json
 import uuid
 import os
 import random
+import time
 from datetime import datetime, timezone, timedelta
 import aiohttp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
@@ -11,7 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 try:
     from web3 import Web3
     BSC_TESTNET_RPC = os.environ.get("BSC_RPC_URL", "https://bsc-testnet-rpc.publicnode.com")
-    w3_deploy = Web3(Web3.HTTPProvider(BSC_TESTNET_RPC))
+    w3_deploy = Web3(Web3.HTTPProvider(BSC_TESTNET_RPC, request_kwargs={"timeout": 15}))
+    try:
+        from web3.middleware import ExtraDataToPOAMiddleware
+        w3_deploy.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+    except Exception:
+        from web3.middleware import geth_poa_middleware
+        w3_deploy.middleware_onion.inject(geth_poa_middleware, layer=0)
     w3_deploy.eth.account.enable_unaudited_hdwallet_features()
 except Exception:
     w3_deploy = None
@@ -115,9 +122,10 @@ class UltraQuantSpotBot:
         ]
         self.min_net_profit_usdt = 0.001
         self.solana_dex_mode = os.environ.get("DEX_MODE", "PANCAKESWAP_BSC_TESTNET")
-        self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", "0xEC09EBf252cc6d0FE4DaCAF8CeC5F7A66b0aaf12")
-        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x8A10FB6121BD30Dc2AB0db7cC21e424A861f4964")
-        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xED58e4E7Ba1f4655F3c86b8B520828C4B2BbbEd7")
+        self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", "0xA4022172e561028ee946837B05CdAE7f0b065e31")
+        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x257D6F4299CDD8EF822dEa0e2a55aBF85Fb1a598")
+        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xd7ba937b9524f45Cf2b4B5137799d19c88405425")
+        self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x181De39606Cb7326a64429FB035f776f7444b5E9")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", "0x10ED43C718714eb63d5aA57B78B54704E256024E")
         self.home_last_ref_price = 0.0
@@ -236,12 +244,18 @@ class UltraQuantSpotBot:
         prog_map = {"V1": 1, "Q2": 2, "T3": 3, "S4": 4, "G5": 5, "N6": 6, "A7": 7, "C8": 8, "S9": 9, "K10": 10}
         p_idx = prog_map.get(str(prog_code).upper(), 1)
         l_idx = max(0, int(level_num) - 1)
-        try:
-            abi = [{"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "uint8", "name": "_program", "type": "uint8"}, {"internalType": "uint8", "name": "_level", "type": "uint8"}], "name": "isUserLevelActive", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}]
-            contract = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.shine_core_address), abi=abi)
-            return bool(contract.functions.isUserLevelActive(Web3.to_checksum_address(wallet_addr), p_idx, l_idx).call())
-        except Exception:
-            return False
+        abi = [{"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "uint8", "name": "_program", "type": "uint8"}, {"internalType": "uint8", "name": "_level", "type": "uint8"}], "name": "isUserLevelActive", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}]
+        contract = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.shine_core_address), abi=abi)
+        u_cs = Web3.to_checksum_address(wallet_addr)
+        for attempt in range(3):
+            try:
+                if bool(contract.functions.isUserLevelActive(u_cs, p_idx, l_idx).call()):
+                    return True
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(1.5)
+        return False
 
     def fetch_wallet_usdt_balance(self, wallet_addr):
         if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
@@ -5236,7 +5250,10 @@ async def create_claim_voucher(request: Request):
         total_earned_wei = int(round(verified_earned * 10**6)) * 10**12
         total_team_wei = int(round(verified_team_earned * 10**6)) * 10**12
         total_global_div_wei = int(round(verified_global_div * 10**6)) * 10**12
-        chain_id = int(w3_deploy.eth.chain_id)
+        try:
+            chain_id = int(w3_deploy.eth.chain_id)
+        except Exception:
+            chain_id = 97
         deadline = int(datetime.now(timezone.utc).timestamp()) + 600
 
         raw_hash = Web3.solidity_keccak(
