@@ -677,10 +677,49 @@ class UltraQuantSpotBot:
         if fund >= 500.0 and len(self.singularity_positions) == 0 and self.singularity_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_singularity_buy()
 
+    def fetch_onchain_registered_members(self):
+        result = {"total_users": 0, "wallets": set(), "upline_map": {}}
+        if not w3_deploy or not Web3.is_address(self.shine_core_address):
+            return result
+        try:
+            core_abi = [
+                {"inputs": [], "name": "lastUserId", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "name": "idToAddress", "outputs": [{"internalType": "address", "name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "users", "outputs": [{"internalType": "uint256", "name": "id", "type": "uint256"}, {"internalType": "address", "name": "upline", "type": "address"}, {"internalType": "uint256", "name": "partnersCount", "type": "uint256"}, {"internalType": "uint256", "name": "joinDate", "type": "uint256"}, {"internalType": "bool", "name": "isRegistered", "type": "bool"}], "stateMutability": "view", "type": "function"}
+            ]
+            core = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.shine_core_address), abi=core_abi)
+            last_id = int(core.functions.lastUserId().call())
+            result["total_users"] = max(1, last_id)
+            for uid in range(1, min(last_id + 1, 500)):
+                addr = str(core.functions.idToAddress(uid).call() or "").lower()
+                if addr and addr != "0x0000000000000000000000000000000000000000":
+                    result["wallets"].add(addr)
+                    try:
+                        u_info = core.functions.users(Web3.to_checksum_address(addr)).call()
+                        up_addr = str(u_info[1] or "").lower()
+                        if up_addr and up_addr != "0x0000000000000000000000000000000000000000":
+                            result["upline_map"][addr] = up_addr
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return result
+
     async def fetch_real_vault_capital_from_slots(self, session):
         root_owner_lower = self.root_owner_address
+        cutoff_prefix = str(self.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
         try:
-            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost") as s_resp:
+            onchain_info = await asyncio.to_thread(self.fetch_onchain_registered_members)
+            if int(onchain_info.get("total_users", 0)) > 0:
+                cnt = int(onchain_info["total_users"])
+                self.home_pool_users = cnt
+                self.micro_pool_users = cnt
+                self.killer2_pool_users = cnt
+                self.killer3_pool_users = cnt
+                self.hyper_pool_users = cnt
+                self.singularity_users = cnt
+            onchain_wallets = onchain_info.get("wallets") or set()
+            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at") as s_resp:
                 if s_resp.status == 200:
                     slot_rows = await s_resp.json()
                     if isinstance(slot_rows, list):
@@ -688,6 +727,11 @@ class UltraQuantSpotBot:
                         for s in slot_rows:
                             w_addr = str(s.get("wallet_address") or "").lower().strip()
                             if not w_addr or w_addr == root_owner_lower:
+                                continue
+                            act_at = str(s.get("activated_at") or "")
+                            if act_at and act_at[:19] < cutoff_prefix:
+                                continue
+                            if onchain_wallets and w_addr not in onchain_wallets:
                                 continue
                             s_key = f"{w_addr}_{s.get('program')}_{s.get('level')}"
                             unique_slots[s_key] = float(s.get("cost") or 0.0)
@@ -789,9 +833,7 @@ class UltraQuantSpotBot:
                                 }
 
                                 if p_id == "ID1_STATE":
-                                    self.showcase_realized_pnl = float(p.get("invested") or 0.0)
-                                    self.showcase_macro_target = float(p.get("target_price") or 0.0)
-                                    self.showcase_wins = int(p.get("sub_trade") or 0)
+                                    continue
                                 elif p_id == "GLOBAL_DIV_STATE":
                                     self.win_trade_counter = int(p.get("sub_trade") or 0)
                                     self.upline_9of10_pool = float(p.get("entry_price") or 0.0)
@@ -851,16 +893,7 @@ class UltraQuantSpotBot:
                                         "profit24h": float(p.get("entry_price") or 0.0)
                                     }
                                 elif p_id.startswith("ID1_"):
-                                    self.showcase_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    if parsed_donor > 0:
-                                        self.showcase_round_spent[parsed_donor] = round(self.showcase_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.showcase_round_borrowed[r_idx] = round(self.showcase_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.showcase_round_spent[r_idx] = round(self.showcase_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    if pos_obj.get("isMacro", False):
-                                        self.showcase_macro_sol += pos_obj["solAmount"]
-                                        self.showcase_macro_invested += pos_obj["invested"]
+                                    continue
                                 elif p_id.startswith("SNG_"):
                                     self.singularity_positions.append(pos_obj)
                                     r_idx = pos_obj["round"]
@@ -1082,31 +1115,10 @@ class UltraQuantSpotBot:
                                 else:
                                     self.home_round_spent[r_idx] = round(self.home_round_spent.get(r_idx, 0.0) + float(p.get("invested", 0.0)), 2)
 
-                            sc_inv_total = sum(float(p.get("invested", 0.0)) for p in self.showcase_positions)
-                            self.showcase_usdt = max(0.0, round(self.showcase_capital + self.showcase_realized_pnl - sc_inv_total, 2))
-                            owner_air = airdrop_user_store.get(self.root_owner_address)
-                            if not owner_air or float(owner_air.get("shineBalance", 0.0)) <= 0.0:
-                                airdrop_user_store[self.root_owner_address] = {
-                                    "success": True,
-                                    "shineBalance": 100000.0,
-                                    "holdings": owner_air.get("holdings", []) if owner_air else [],
-                                    "ordersHistory": owner_air.get("ordersHistory", []) if owner_air else [],
-                                    "realizedProfit": owner_air.get("realizedProfit", 0.0) if owner_air else 0.0,
-                                    "profit24h": owner_air.get("profit24h", 0.0) if owner_air else 0.0
-                                }
-                                await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
-                                    "id": f"AIR_{self.root_owner_address}",
-                                    "round": 0,
-                                    "sub_trade": 0,
-                                    "label": json.dumps({"holdings": airdrop_user_store[self.root_owner_address]["holdings"], "ordersHistory": airdrop_user_store[self.root_owner_address]["ordersHistory"]}),
-                                    "entry_price": airdrop_user_store[self.root_owner_address]["profit24h"],
-                                    "sol_amount": airdrop_user_store[self.root_owner_address]["realizedProfit"],
-                                    "invested": 100000.0,
-                                    "is_macro": False,
-                                    "target_price": 0.0
-                                })
+                            self.showcase_positions = []
+                            self.showcase_usdt = 0.0
 
-                async with session.get(f"{SUPABASE_URL}/rest/v1/trades_history?order=created_at.desc&limit=500") as resp:
+                async with session.get(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=gte.{self.contract_deploy_iso}&order=created_at.desc&limit=500") as resp:
                     if resp.status == 200:
                         t_data = await resp.json()
                         if isinstance(t_data, list):
@@ -1817,10 +1829,12 @@ class UltraQuantSpotBot:
             "scalpTradesHistory": self.scalp_trades_history,
             "manualTradesHistory": user_manual_trades,
             "latestSignal": self.latest_signal,
-            "botThought": ai_thoughts,
+           "botThought": ai_thoughts,
+            "ownerRealCapital": round(self.owner_real_capital, 2),
+            "activeUsersCount": max(1, int(getattr(self, "home_pool_users", 1))),
             "hyperPoolActive": self.total_user_capital >= 300.0,
             "ownerFeePool": round(self.owner_fee_pool, 6),
-            "hyperPoolUsers": 1,
+            "hyperPoolUsers": max(1, int(getattr(self, "hyper_pool_users", 1))),
             "hyperPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.hyper_positions), 2),
             "hyperUserInvestment": round(self.total_user_capital, 2),
             "hyperTradeSize": round(self.get_tier_config()["size"], 2),
@@ -1873,7 +1887,7 @@ class UltraQuantSpotBot:
             "killer3TotalTrades": self.killer3_total_trades,
             "killer3IdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
             "singularityActive": self.total_user_capital >= 500.0,
-            "singularityUsers": 1,
+            "singularityUsers": max(1, int(getattr(self, "singularity_users", 1))),
             "singularityPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.singularity_positions), 2),
             "singularityUserInvestment": round(self.total_user_capital, 2),
             "singularityTradeSize": round(self.get_tier_config()["size"], 2),
@@ -1887,7 +1901,7 @@ class UltraQuantSpotBot:
             "singularityTbLowest": round(self.singularity_tb_lowest, 2),
             "autoLoops": user_auto_loops,
             "copySubscribers": user_copy_subs,
-            "ownerShowcase": self.get_showcase_state()
+            "ownerShowcase": None
         }
 
     def get_round_top_price(self, round_num):
@@ -4365,7 +4379,6 @@ class UltraQuantSpotBot:
                         "price": round(self.live_price, 2),
                         "text": f"HOLDING SOL @ ${round(self.live_price, 2)} (Avg Entry: ${round(self.avg_entry_price, 2)}, Whales Re-accumulating)"
                     }
-        self.run_showcase_tick()
         if self.is_paused:
             return
 
@@ -4923,11 +4936,26 @@ def health():
 def get_bot_status(wallet: str = ""):
     return bot.get_state(wallet)
 
+def fetch_onchain_shine_balance(wallet_addr: str) -> float:
+    if not w3_deploy or not Web3.is_address(wallet_addr) or not Web3.is_address(bot.shine_token_address):
+        return 0.0
+    try:
+        abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
+        token = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.shine_token_address), abi=abi)
+        raw = token.functions.balanceOf(Web3.to_checksum_address(wallet_addr)).call()
+        return round(float(raw) / 1e18, 4)
+    except Exception:
+        return 0.0
+
 @app.get("/api/airdrop/{wallet}")
 async def get_airdrop_data(wallet: str):
     w_lower = str(wallet or "").lower().strip()
+    onchain_shine = await asyncio.to_thread(fetch_onchain_shine_balance, w_lower)
     if w_lower in airdrop_user_store:
-        return airdrop_user_store[w_lower]
+        obj = dict(airdrop_user_store[w_lower])
+        if onchain_shine > 0:
+            obj["shineBalance"] = onchain_shine
+        return obj
     try:
         async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
             async with session.get(f"{SUPABASE_URL}/rest/v1/active_positions?id=eq.AIR_{w_lower}") as resp:
@@ -4937,9 +4965,10 @@ async def get_airdrop_data(wallet: str):
                         row = rows[0]
                         lbl = str(row.get("label") or "")
                         extra = json.loads(lbl) if lbl.startswith("{") else {}
+                        stored_bal = float(row.get("invested") or 0.0)
                         obj = {
                             "success": True,
-                            "shineBalance": float(row.get("invested") or 0.0),
+                            "shineBalance": onchain_shine if onchain_shine > 0 else stored_bal,
                             "holdings": extra.get("holdings", []),
                             "ordersHistory": extra.get("ordersHistory", []),
                             "realizedProfit": float(row.get("sol_amount") or 0.0),
@@ -4949,11 +4978,7 @@ async def get_airdrop_data(wallet: str):
                         return obj
     except Exception:
         pass
-    if w_lower == bot.root_owner_address:
-        owner_obj = {"success": True, "shineBalance": 100000.0, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
-        airdrop_user_store[w_lower] = owner_obj
-        return owner_obj
-    return {"success": True, "shineBalance": 0.0, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
+    return {"success": True, "shineBalance": onchain_shine, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
 
 async def persist_airdrop_user(w_lower, obj):
     airdrop_user_store[w_lower] = obj
@@ -5197,18 +5222,23 @@ async def create_claim_voucher(request: Request):
 
         user_slot_cost = 0.0
         direct_team_cost = 0.0
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost") as resp_s:
-                all_slot_rows = await resp_s.json() if resp_s.status == 200 else []
-            async with session.get(f"{SUPABASE_URL}/rest/v1/shine_members?upline_address=eq.{w_lower}&select=wallet_address") as resp_m:
-                direct_rows = await resp_m.json() if resp_m.status == 200 else []
+        onchain_info = await asyncio.to_thread(bot.fetch_onchain_registered_members)
+        onchain_wallets = onchain_info.get("wallets") or set()
+        upline_map = onchain_info.get("upline_map") or {}
+        direct_wallets = {dw for dw, up in upline_map.items() if up == w_lower and dw != w_lower}
+        cutoff_prefix = str(bot.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
 
-            direct_wallets = set()
-            if isinstance(direct_rows, list):
-                for dm in direct_rows:
-                    dw = str(dm.get("wallet_address") or "").lower().strip()
-                    if dw and dw != w_lower:
-                        direct_wallets.add(dw)
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at") as resp_s:
+                all_slot_rows = await resp_s.json() if resp_s.status == 200 else []
+            if not direct_wallets:
+                async with session.get(f"{SUPABASE_URL}/rest/v1/shine_members?upline_address=eq.{w_lower}&select=wallet_address") as resp_m:
+                    direct_rows = await resp_m.json() if resp_m.status == 200 else []
+                    if isinstance(direct_rows, list):
+                        for dm in direct_rows:
+                            dw = str(dm.get("wallet_address") or "").lower().strip()
+                            if dw and dw != w_lower:
+                                direct_wallets.add(dw)
 
             user_uniq = {}
             team_uniq = {}
@@ -5216,6 +5246,11 @@ async def create_claim_voucher(request: Request):
             if isinstance(all_slot_rows, list):
                 for r in all_slot_rows:
                     rw = str(r.get("wallet_address") or "").lower().strip()
+                    act_at = str(r.get("activated_at") or "")
+                    if act_at and act_at[:19] < cutoff_prefix:
+                        continue
+                    if onchain_wallets and rw not in onchain_wallets:
+                        continue
                     sk = f"{rw}_{r.get('program')}_{r.get('level')}"
                     c_val = float(r.get("cost") or 0.0)
                     if rw and rw != bot.root_owner_address:
@@ -5663,13 +5698,11 @@ async def self_keep_alive_ping():
                     bot.singularity_pool_balance = bot.usdt_balance
                     bot.showcase_positions.clear()
                     bot.showcase_trades_history.clear()
-                    await bot.db_save_showcase_state()
                     await bot.db_sync_state()
                     bot.check_and_trigger_fund_tiers()
         except Exception:
             pass
         if getattr(bot, "db_loaded", False):
-            await bot.db_save_showcase_state()
             await bot.db_sync_state(force=True)
         await bot.db_save_commodity_state()
         for u in ping_urls:
@@ -5680,6 +5713,77 @@ async def self_keep_alive_ping():
             except Exception:
                 pass
         await asyncio.sleep(60)
+
+@app.get("/api/admin/reset-fresh-contract")
+async def reset_fresh_contract_state(key: str = ""):
+    admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
+    if not admin_key or key != admin_key:
+        return {"status": "ERROR", "message": "Invalid admin key"}
+    bot.active_positions = []
+    bot.micro_positions = []
+    bot.killer2_positions = []
+    bot.killer3_positions = []
+    bot.hyper_positions = []
+    bot.singularity_positions = []
+    bot.airdrop_positions = []
+    bot.charity_positions = []
+    bot.showcase_positions = []
+    bot.showcase_trades_history = []
+    bot.trades_history = []
+    bot.spot_trades_history = []
+    bot.micro_trades_history = []
+    bot.killer2_trades_history = []
+    bot.killer3_trades_history = []
+    bot.hyper_trades_history = []
+    bot.singularity_trades_history = []
+    bot.scalp_trades_history = []
+    bot.realized_pnl = 0.0
+    bot.spot_realized_pnl = 0.0
+    bot.micro_realized_pnl = 0.0
+    bot.killer2_realized_pnl = 0.0
+    bot.killer3_realized_pnl = 0.0
+    bot.hyper_realized_pnl = 0.0
+    bot.singularity_realized_pnl = 0.0
+    bot.micro_total_trades = 0
+    bot.killer2_total_trades = 0
+    bot.killer3_total_trades = 0
+    bot.hyper_total_trades = 0
+    bot.singularity_total_trades = 0
+    bot.win_trade_counter = 0
+    bot.upline_9of10_pool = 0.0
+    bot.global_div_1of10_pool = 0.0
+    bot.owner_profit_5pct_pool = 0.0
+    bot.airdrop_5pct_pool = 0.0
+    bot.charity_5pct_pool = 0.0
+    bot.owner_real_capital = 0.0
+    bot.invested_amount = 0.0
+    bot.sol_balance = 0.0
+    bot.macro_vault_sol = 0.0
+    bot.macro_vault_invested = 0.0
+    bot.singularity_macro_sol = 0.0
+    bot.singularity_macro_invested = 0.0
+    bot.home_round_spent = {r: 0.0 for r in range(1, 11)}
+    bot.home_round_borrowed = {r: 0.0 for r in range(1, 11)}
+    bot.micro_round_spent = {r: 0.0 for r in range(1, 11)}
+    bot.killer2_round_spent = {r: 0.0 for r in range(1, 11)}
+    bot.killer3_round_spent = {r: 0.0 for r in range(1, 11)}
+    bot.hyper_round_spent = {r: 0.0 for r in range(1, 11)}
+    bot.singularity_round_spent = {r: 0.0 for r in range(1, 11)}
+    cutoff_iso = bot.contract_deploy_iso
+    async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+        await session.delete(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=lt.{cutoff_iso}")
+        await session.delete(f"{SUPABASE_URL}/rest/v1/active_positions?id=like.ID1_%25")
+        await session.delete(f"{SUPABASE_URL}/rest/v1/user_activated_slots?activated_at=lt.{cutoff_iso}")
+        await session.delete(f"{SUPABASE_URL}/rest/v1/shine_referral_rewards?created_at=lt.{cutoff_iso}")
+        real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
+        bot.total_user_capital = float(real_slots_cap or 0.0)
+        bot.usdt_balance = bot.total_user_capital
+        bot.hyper_pool_balance = bot.usdt_balance
+        bot.singularity_pool_balance = bot.usdt_balance
+    await bot.db_save_global_div_state()
+    await bot.db_sync_state(force=True)
+    await manager.broadcast("")
+    return {"status": "SUCCESS", "totalUserCapital": bot.total_user_capital, "activeUsers": bot.home_pool_users}
 
 @app.on_event("startup")
 async def startup_event():
