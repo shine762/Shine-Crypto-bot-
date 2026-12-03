@@ -150,6 +150,9 @@ class UltraQuantSpotBot:
         self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
+        self.is_render_primary = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
+        self.is_standby_backup = (not self.is_render_primary)
+        self.render_miss_count = 0
         self.home_last_ref_price = 0.0
         self.grid_top = 250.0
         self.airdrop_positions = []
@@ -4456,7 +4459,7 @@ class UltraQuantSpotBot:
                         "price": round(self.live_price, 2),
                         "text": f"HOLDING SOL @ ${round(self.live_price, 2)} (Avg Entry: ${round(self.avg_entry_price, 2)}, Whales Re-accumulating)"
                     }
-        if self.is_paused:
+        if self.is_paused or getattr(self, "is_standby_backup", False):
             return
 
         self.check_and_trigger_fund_tiers()
@@ -5795,14 +5798,27 @@ async def cleanup_all_bots_24h_history():
 
 async def self_keep_alive_ping():
     await asyncio.sleep(5)
-    ping_urls = [
-        "https://shine-crypto-bot.onrender.com/status",
-        "https://shine-crypto-bot.fastapicloud.dev/status"
-    ]
+    render_status_url = "https://shine-crypto-bot.onrender.com/status"
+    fastapi_status_url = "https://shine-crypto-bot.fastapicloud.dev/status"
     timeout = aiohttp.ClientTimeout(total=8)
     while True:
-        try:
-            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
+        if not bot.is_render_primary:
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as chk_s:
+                    async with chk_s.get(render_status_url) as r_chk:
+                        if r_chk.status == 200:
+                            bot.render_miss_count = 0
+                            bot.is_standby_backup = True
+                        else:
+                            bot.render_miss_count += 1
+            except Exception:
+                bot.render_miss_count += 1
+            if bot.render_miss_count >= 2 and bot.is_standby_backup:
+                await bot.load_from_database()
+                bot.is_standby_backup = False
+        if not getattr(bot, "is_standby_backup", False):
+            try:
+                async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
                 real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
                 target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
                 if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
@@ -5836,14 +5852,14 @@ async def self_keep_alive_ping():
                     await bot.db_sync_state()
                     bot.check_and_trigger_fund_tiers()
         except Exception:
-            pass
-        if getattr(bot, "db_loaded", False):
-            await bot.db_sync_state(force=True)
-        await bot.db_save_commodity_state()
-        for u in ping_urls:
+                pass
+            if getattr(bot, "db_loaded", False):
+                await bot.db_sync_state(force=True)
+            await bot.db_save_commodity_state()
+            self_url = render_status_url if bot.is_render_primary else fastapi_status_url
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(u) as resp:
+                    async with session.get(self_url) as resp:
                         pass
             except Exception:
                 pass
