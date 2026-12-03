@@ -9,10 +9,23 @@ import aiohttp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+import threading
+
+NETWORK_MODE = os.environ.get("NETWORK_MODE", "TESTNET").upper().strip()
+IS_MAINNET = (NETWORK_MODE == "MAINNET")
+MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
+DEFAULT_RPC_URL = "https://bsc-dataseed.binance.org/" if IS_MAINNET else "https://bsc-testnet-rpc.publicnode.com"
+DEFAULT_USDT_ADDR = "0x55d398326f99059fF775485246999027B3197955" if IS_MAINNET else "0xA4022172e561028ee946837B05CdAE7f0b065e31"
+DEFAULT_ROUTER_ADDR = "0x10ED43C718714eb63d5aA57B78B54704E256024E" if IS_MAINNET else "0xD99D1c33F9fC3444f8101754aBC46c52416550D1"
+DEFAULT_WBNB_ADDR = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" if IS_MAINNET else "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd"
+DEFAULT_TARGET_TOKEN = "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF" if IS_MAINNET else DEFAULT_WBNB_ADDR
+BSCSCAN_BASE = "https://bscscan.com" if IS_MAINNET else "https://testnet.bscscan.com"
+tx_nonce_lock = threading.Lock()
+
 try:
     from web3 import Web3
-    BSC_TESTNET_RPC = os.environ.get("BSC_RPC_URL", "https://bsc-testnet-rpc.publicnode.com")
-    w3_deploy = Web3(Web3.HTTPProvider(BSC_TESTNET_RPC, request_kwargs={"timeout": 15}))
+    BSC_RPC_URL = os.environ.get("BSC_RPC_URL", DEFAULT_RPC_URL)
+    w3_deploy = Web3(Web3.HTTPProvider(BSC_RPC_URL, request_kwargs={"timeout": 15}))
     try:
         from web3.middleware import ExtraDataToPOAMiddleware
         w3_deploy.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
@@ -121,13 +134,22 @@ class UltraQuantSpotBot:
             {"id": "PROD_10", "name": "Shine Facial Kit", "basePrice": 100.0, "currentPrice": 100.0, "change24h": 0.0, "high24h": 100.0, "low24h": 100.0, "volume": 520}
         ]
         self.min_net_profit_usdt = 0.001
-        self.solana_dex_mode = os.environ.get("DEX_MODE", "PANCAKESWAP_BSC_TESTNET")
-        self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", "0xA4022172e561028ee946837B05CdAE7f0b065e31")
-        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x257D6F4299CDD8EF822dEa0e2a55aBF85Fb1a598")
-        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xd7ba937b9524f45Cf2b4B5137799d19c88405425")
+        self.network_mode = NETWORK_MODE
+        self.solana_dex_mode = os.environ.get("DEX_MODE", f"PANCAKESWAP_BSC_{NETWORK_MODE}")
+        self.dex_execution_mode = os.environ.get("DEX_EXECUTION_MODE", "VAULT_ONCHAIN").upper().strip()
+        self.dex_slippage_bps = int(os.environ.get("DEX_SLIPPAGE_BPS", "150"))
+        self.contract_deploy_iso = os.environ.get("CONTRACT_DEPLOY_ISO", "2026-12-02T18:10:00Z")
+        self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", DEFAULT_USDT_ADDR)
+        self.bsc_wbnb_address = os.environ.get("BSC_WBNB_ADDRESS", DEFAULT_WBNB_ADDR)
+        self.bsc_target_token = os.environ.get("BSC_TARGET_TOKEN", DEFAULT_TARGET_TOKEN)
+        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x71E708e2D224eA682DEb70B523a170D6E91a935d")
+        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0x03E5487790C577097a6C5ea20b779d48af593a72")
         self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x181De39606Cb7326a64429FB035f776f7444b5E9")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
-        self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", "0x10ED43C718714eb63d5aA57B78B54704E256024E")
+        self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
+        self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
+        self.last_dex_tx_hash = ""
+        self.last_dex_error = ""
         self.home_last_ref_price = 0.0
         self.grid_top = 250.0
         self.airdrop_positions = []
@@ -222,21 +244,7 @@ class UltraQuantSpotBot:
         self.singularity_tb_lowest = 0.0
         self.singularity_last_ref_price = 0.0
         self.owner_real_capital = 0.0
-        self.showcase_capital = 100000.0
-        self.showcase_usdt = 100000.0
-        self.showcase_wins = 0
-        self.showcase_positions = []
-        self.showcase_trades_history = []
-        self.showcase_realized_pnl = 0.0
-        self.showcase_ts_high = 0.0
-        self.showcase_ts_low = 0.0
-        self.showcase_macro_sol = 0.0
-        self.showcase_macro_invested = 0.0
-        self.showcase_macro_target = 0.0
-        self.showcase_macro_ts_high = 0.0
-        self.showcase_macro_ts_low = 0.0
-        self.showcase_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.showcase_round_borrowed = {r: 0.0 for r in range(1, 11)}
+        
 
     def verify_user_slot_onchain(self, wallet_addr, prog_code="V1", level_num=1):
         if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
@@ -298,32 +306,89 @@ class UltraQuantSpotBot:
             self.http_session = aiohttp.ClientSession(headers=SUPABASE_HEADERS, connector=connector, timeout=timeout)
         return self.http_session
 
-    async def db_save_showcase_state(self):
-        if not getattr(self, "db_loaded", False):
-            return
+    def recalc_bot_usdt_balance(self):
+        scalp_active_cost = (
+            sum(float(p.get("invested", 0.0)) for p in self.micro_positions)
+            + sum(float(p.get("invested", 0.0)) for p in self.killer2_positions)
+            + sum(float(p.get("invested", 0.0)) for p in self.killer3_positions)
+            + sum(float(p.get("invested", 0.0)) for p in self.hyper_positions)
+            + sum(float(p.get("invested", 0.0)) for p in self.singularity_positions)
+        )
+        reg_active_cost = sum(float(p.get("invested", 0.0)) for p in self.active_positions if not p.get("isMacro", False))
+        total_active_cost = reg_active_cost + scalp_active_cost + self.macro_vault_invested
+        self.usdt_balance = max(0.0, round(self.total_user_capital + self.realized_pnl - total_active_cost, 2))
+        self.hyper_pool_balance = self.usdt_balance
+        self.singularity_pool_balance = self.usdt_balance
+
+    def _execute_vault_swap_sync(self, is_buy, amount_in_human, owner_fee_human=0.0):
+        if self.dex_execution_mode != "VAULT_ONCHAIN":
+            return {"status": "SIMULATED", "txHash": ""}
+        if not w3_deploy or not BOT_EXECUTOR_KEY:
+            return {"status": "SKIPPED_NO_KEY", "txHash": ""}
         try:
-            session = await self.get_http_session()
-            state_row = {
-                "id": "ID1_STATE",
-                "round": 0,
-                "sub_trade": int(self.showcase_wins),
-                "label": "ID1_STATE",
-                "entry_price": round(self.showcase_capital, 2),
-                "sol_amount": round(self.showcase_macro_sol, 4),
-                "invested": round(self.showcase_realized_pnl, 4),
-                "is_macro": False,
-                "target_price": round(self.showcase_macro_target, 2)
-            }
-            for _ in range(3):
-                try:
-                    async with session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=state_row) as resp:
-                        if resp.status in (200, 201, 204):
-                            break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
-        except Exception:
-            pass
+            acct = w3_deploy.eth.account.from_key(BOT_EXECUTOR_KEY)
+            vault_cs = Web3.to_checksum_address(self.shine_vault_address)
+            router_cs = Web3.to_checksum_address(self.bsc_pancake_router)
+            usdt_cs = Web3.to_checksum_address(self.bsc_usdt_address)
+            target_cs = Web3.to_checksum_address(self.bsc_target_token)
+            token_in = usdt_cs if is_buy else target_cs
+            token_out = target_cs if is_buy else usdt_cs
+            if token_in.lower() == token_out.lower():
+                return {"status": "SKIPPED_SAME_TOKEN", "txHash": ""}
+            erc20_abi = [
+                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
+            ]
+            router_abi = [
+                {"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}
+            ]
+            vault_abi = [
+                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwap", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
+            ]
+            in_contract = w3_deploy.eth.contract(address=token_in, abi=erc20_abi)
+            try:
+                in_dec = int(in_contract.functions.decimals().call())
+            except Exception:
+                in_dec = 18
+            amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
+            owner_fee_wei = int(float(owner_fee_human) * (10 ** in_dec)) if (is_buy and owner_fee_human > 0) else 0
+            if amount_in_wei <= 0:
+                return {"status": "SKIPPED_ZERO", "txHash": ""}
+            vault_bal_wei = int(in_contract.functions.balanceOf(vault_cs).call())
+            if vault_bal_wei < (amount_in_wei + owner_fee_wei):
+                if vault_bal_wei <= owner_fee_wei:
+                    return {"status": "INSUFFICIENT_VAULT_BAL", "txHash": ""}
+                amount_in_wei = vault_bal_wei - owner_fee_wei
+            router_c = w3_deploy.eth.contract(address=router_cs, abi=router_abi)
+            amounts = router_c.functions.getAmountsOut(amount_in_wei, [token_in, token_out]).call()
+            min_out_wei = max(1, int(amounts[-1] * (10000 - self.dex_slippage_bps) // 10000))
+            vault_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_abi)
+            deadline = int(time.time()) + 180
+            with tx_nonce_lock:
+                nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei("3", "gwei"))
+                tx = vault_c.functions.executeVaultSwap(
+                    router_cs, token_in, token_out, amount_in_wei, min_out_wei, owner_fee_wei, deadline
+                ).build_transaction({
+                    "from": acct.address,
+                    "nonce": nonce,
+                    "gas": 380000,
+                    "gasPrice": gas_price,
+                    "chainId": w3_deploy.eth.chain_id
+                })
+                tx_hash, receipt = send_signed_tx(tx, BOT_EXECUTOR_KEY)
+            if int(getattr(receipt, "status", 0)) == 1:
+                self.last_dex_tx_hash = tx_hash
+                self.last_dex_error = ""
+                return {"status": "CONFIRMED", "txHash": tx_hash}
+            self.last_dex_error = f"Reverted: {tx_hash}"
+            return {"status": "REVERTED", "txHash": tx_hash}
+        except Exception as exc:
+            self.last_dex_error = str(exc)[:180]
+            return {"status": "ERROR", "error": self.last_dex_error}
+
+    async def dispatch_dex_swap(self, is_buy, amount_in_human, owner_fee_human=0.0):
+        return await asyncio.to_thread(self._execute_vault_swap_sync, is_buy, amount_in_human, owner_fee_human)
 
     async def db_save_global_div_state(self):
         try:
@@ -336,7 +401,8 @@ class UltraQuantSpotBot:
                     "owner": round(self.owner_profit_5pct_pool, 6),
                     "airdrop": round(self.airdrop_5pct_pool, 6),
                     "charity": round(self.charity_5pct_pool, 6),
-                    "shineFee": round(self.owner_shine_fee_pool, 6)
+                    "shineFee": round(self.owner_shine_fee_pool, 6),
+                    "ownerFeePool": round(self.owner_fee_pool, 6)
                 }),
                 "entry_price": round(self.upline_9of10_pool, 6),
                 "sol_amount": 0.0,
@@ -678,32 +744,49 @@ class UltraQuantSpotBot:
             self.execute_singularity_buy()
 
     def fetch_onchain_registered_members(self):
-        result = {"total_users": 0, "wallets": set(), "upline_map": {}}
+        cache = self.cached_onchain_members
         if not w3_deploy or not Web3.is_address(self.shine_core_address):
-            return result
+            return cache
         try:
             core_abi = [
                 {"inputs": [], "name": "lastUserId", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "name": "idToAddress", "outputs": [{"internalType": "address", "name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "users", "outputs": [{"internalType": "uint256", "name": "id", "type": "uint256"}, {"internalType": "address", "name": "upline", "type": "address"}, {"internalType": "uint256", "name": "partnersCount", "type": "uint256"}, {"internalType": "uint256", "name": "joinDate", "type": "uint256"}, {"internalType": "bool", "name": "isRegistered", "type": "bool"}], "stateMutability": "view", "type": "function"}
             ]
-            core = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.shine_core_address), abi=core_abi)
+            mc_abi = [
+                {"inputs": [{"components": [{"internalType": "address", "name": "target", "type": "address"}, {"internalType": "bool", "name": "allowFailure", "type": "bool"}, {"internalType": "bytes", "name": "callData", "type": "bytes"}], "internalType": "struct Multicall3.Call3[]", "name": "calls", "type": "tuple[]"}], "name": "aggregate3", "outputs": [{"components": [{"internalType": "bool", "name": "success", "type": "bool"}, {"internalType": "bytes", "name": "returnData", "type": "bytes"}], "internalType": "struct Multicall3.Result[]", "name": "returnData", "type": "tuple[]"}], "stateMutability": "payable", "type": "function"}
+            ]
+            core_cs = Web3.to_checksum_address(self.shine_core_address)
+            core = w3_deploy.eth.contract(address=core_cs, abi=core_abi)
+            mc = w3_deploy.eth.contract(address=Web3.to_checksum_address(MULTICALL3_ADDRESS), abi=mc_abi)
             last_id = int(core.functions.lastUserId().call())
-            result["total_users"] = max(1, last_id)
-            for uid in range(1, min(last_id + 1, 500)):
-                addr = str(core.functions.idToAddress(uid).call() or "").lower()
-                if addr and addr != "0x0000000000000000000000000000000000000000":
-                    result["wallets"].add(addr)
-                    try:
-                        u_info = core.functions.users(Web3.to_checksum_address(addr)).call()
-                        up_addr = str(u_info[1] or "").lower()
-                        if up_addr and up_addr != "0x0000000000000000000000000000000000000000":
-                            result["upline_map"][addr] = up_addr
-                    except Exception:
-                        pass
+            cache["total_users"] = max(1, last_id)
+            start_uid = max(1, int(cache.get("last_id", 0)) + 1)
+            if last_id >= start_uid:
+                new_addrs = []
+                for chunk_start in range(start_uid, last_id + 1, 200):
+                    chunk_end = min(last_id + 1, chunk_start + 200)
+                    calls = [(core_cs, True, core.encode_abi("idToAddress", [uid])) for uid in range(chunk_start, chunk_end)]
+                    res_list = mc.functions.aggregate3(calls).call()
+                    for ok, raw_bytes in res_list:
+                        if ok and len(raw_bytes) >= 32:
+                            addr = ("0x" + raw_bytes[-20:].hex()).lower()
+                            if addr != "0x0000000000000000000000000000000000000000":
+                                cache["wallets"].add(addr)
+                                new_addrs.append(addr)
+                for chunk_start in range(0, len(new_addrs), 200):
+                    sub_addrs = new_addrs[chunk_start:chunk_start + 200]
+                    u_calls = [(core_cs, True, core.encode_abi("users", [Web3.to_checksum_address(a)])) for a in sub_addrs]
+                    u_res = mc.functions.aggregate3(u_calls).call()
+                    for addr, (ok, raw_bytes) in zip(sub_addrs, u_res):
+                        if ok and len(raw_bytes) >= 64:
+                            up_addr = ("0x" + raw_bytes[44:64].hex()).lower()
+                            if up_addr != "0x0000000000000000000000000000000000000000":
+                                cache["upline_map"][addr] = up_addr
+                cache["last_id"] = last_id
         except Exception:
             pass
-        return result
+        return cache
 
     async def fetch_real_vault_capital_from_slots(self, session):
         root_owner_lower = self.root_owner_address
@@ -788,11 +871,6 @@ class UltraQuantSpotBot:
                             self.singularity_positions = []
                             self.airdrop_positions = []
                             self.charity_positions = []
-                            self.showcase_positions = []
-                            self.showcase_macro_sol = 0.0
-                            self.showcase_macro_invested = 0.0
-                            self.showcase_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.showcase_round_borrowed = {r: 0.0 for r in range(1, 11)}
                             self.hyper_round_spent = {r: 0.0 for r in range(1, 11)}
                             self.hyper_round_borrowed = {r: 0.0 for r in range(1, 11)}
                             self.micro_round_spent = {r: 0.0 for r in range(1, 11)}
@@ -845,6 +923,7 @@ class UltraQuantSpotBot:
                                             self.airdrop_5pct_pool = float(g_meta.get("airdrop") or 0.0)
                                             self.charity_5pct_pool = float(g_meta.get("charity") or 0.0)
                                             self.owner_shine_fee_pool = float(g_meta.get("shineFee") or 0.0)
+                                            self.owner_fee_pool = float(g_meta.get("ownerFeePool") or 0.0)
                                         except Exception:
                                             pass
                                 elif p_id == "REF_PRICE_STATE":
@@ -1115,9 +1194,6 @@ class UltraQuantSpotBot:
                                 else:
                                     self.home_round_spent[r_idx] = round(self.home_round_spent.get(r_idx, 0.0) + float(p.get("invested", 0.0)), 2)
 
-                            self.showcase_positions = []
-                            self.showcase_usdt = 0.0
-
                 async with session.get(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=gte.{self.contract_deploy_iso}&order=created_at.desc&limit=500") as resp:
                     if resp.status == 200:
                         t_data = await resp.json()
@@ -1126,7 +1202,6 @@ class UltraQuantSpotBot:
                             wallet_logs = []
                             scalp_logs = []
                             all_logs = []
-                            self.showcase_trades_history = []
                             seen_trade_keys = set()
                             m_pnl = 0.0
                             m_count = 0
@@ -1177,7 +1252,6 @@ class UltraQuantSpotBot:
                                 if ord_id.startswith(("AIR9_", "CHR10_")) or "ROUND9_" in e_type or "ROUND10_" in e_type:
                                     continue
                                 if ord_id.startswith("ID1_") or "ID1_SHOWCASE" in e_type:
-                                    self.showcase_trades_history.append(formatted_t)
                                     continue
                                 all_logs.append(formatted_t)
                                 is_sell_trade = (t.get("side") in ["SELL", "AUTO_LOOP_SELL"] or "SELL" in e_type or "EXIT" in e_type or "PROFIT" in e_type)
@@ -1290,6 +1364,7 @@ class UltraQuantSpotBot:
         self.last_db_sync_ts = now_ts
         try:
             payload = {
+                "id": 1,
                 "total_user_capital": round(self.total_user_capital, 2),
                 "usdt_balance": round(self.usdt_balance, 2),
                 "wallet_balance": round(self.manual_test_balance, 2),
@@ -1313,7 +1388,7 @@ class UltraQuantSpotBot:
             }
             session = await self.get_http_session()
             await asyncio.gather(
-                session.patch(f"{SUPABASE_URL}/rest/v1/bot_state?id=eq.1", json=payload),
+                session.post(f"{SUPABASE_URL}/rest/v1/bot_state?on_conflict=id", json=payload),
                 self.db_save_ref_prices(),
                 return_exceptions=True
             )
@@ -1899,9 +1974,11 @@ class UltraQuantSpotBot:
             "singularityMacroSol": round(self.singularity_macro_sol, 4),
             "singularityMacroInvested": round(self.singularity_macro_invested, 2),
             "singularityTbLowest": round(self.singularity_tb_lowest, 2),
-            "autoLoops": user_auto_loops,
+           "autoLoops": user_auto_loops,
             "copySubscribers": user_copy_subs,
-            "ownerShowcase": None
+            "networkMode": self.network_mode,
+            "dexExecutionMode": self.dex_execution_mode,
+            "lastDexTxHash": self.last_dex_tx_hash
         }
 
     def get_round_top_price(self, round_num):
@@ -2028,11 +2105,10 @@ class UltraQuantSpotBot:
         allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, cfg["bot_fund"])
         if not allowed:
             return
-        is_macro_hold = False
         invest_target = target_size
-
         fee = invest_target * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
+        owner_spread = max(0.0, fee - (invest_target * self.dex_actual_fee_pct))
+        self.owner_fee_pool = round(self.owner_fee_pool + owner_spread, 6)
         net_invest = invest_target - fee
         sol_bought = net_invest / self.live_price
         self.usdt_balance = round(self.usdt_balance - invest_target, 2)
@@ -2040,9 +2116,7 @@ class UltraQuantSpotBot:
         self.sub_trade_count = self.round_trades_done[cur_rnd]
         pos_id = str(uuid.uuid4())[:8].upper()
 
-        self.sol_balance += sol_bought
-        self.invested_amount += invest_target
-        self.avg_entry_price = self.invested_amount / self.sol_balance if self.sol_balance > 0 else 0.0
+        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, owner_spread))
         target_exit = round(self.live_price + 0.40, 2)
         if borrowed_donor > 0:
             pos_label = f"R{cur_rnd} (LOAN R{borrowed_donor} #{self.sub_trade_count})"
@@ -2065,9 +2139,10 @@ class UltraQuantSpotBot:
         }
 
         self.active_positions.append(pos)
+        self.sync_portfolio_totals()
         self.trigger_copy_buy("VELOCITY_DCA", self.live_price)
         t_record = {
-            "orderId": pos_id,
+            "orderId": pos_id + "_B",
             "side": "BUY",
             "price": round(self.live_price, 2),
             "solAmount": round(sol_bought, 4),
@@ -2980,6 +3055,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (sold_value * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (sold_value * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -3068,6 +3144,7 @@ class UltraQuantSpotBot:
 
         fee = target_size * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(True, target_size, max(0.0, fee - (target_size * self.dex_actual_fee_pct))))
         net_invest = target_size - fee
         sol_amt = net_invest / self.live_price
         self.usdt_balance = round(self.usdt_balance - target_size, 2)
@@ -3129,6 +3206,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -3228,10 +3306,7 @@ class UltraQuantSpotBot:
 
     
 
-    def get_scavenged_idle_fund(self):
-        if self.usdt_balance < 10.0:
-            return 0.0
-        return self.usdt_balance
+    
 
     def execute_micro_buy(self):
         min_ord = self.get_min_order_size()
@@ -3261,6 +3336,7 @@ class UltraQuantSpotBot:
 
         fee = invest_target * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
         net_invest = invest_target - fee
         sol_amt = net_invest / self.live_price
         self.usdt_balance = round(self.usdt_balance - invest_target, 2)
@@ -3321,6 +3397,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -3426,10 +3503,7 @@ class UltraQuantSpotBot:
         else:
             self.micro_tb_active = False
 
-    def get_killer2_idle_fund(self):
-        if self.usdt_balance < 10.0:
-            return 0.0
-        return self.usdt_balance
+    
 
     def execute_killer2_buy(self):
         min_ord = self.get_min_order_size()
@@ -3459,6 +3533,7 @@ class UltraQuantSpotBot:
 
         fee = invest_target * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
         net_invest = invest_target - fee
         sol_amt = net_invest / self.live_price
         self.usdt_balance = round(self.usdt_balance - invest_target, 2)
@@ -3519,6 +3594,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -3624,10 +3700,7 @@ class UltraQuantSpotBot:
         else:
             self.killer2_tb_active = False
 
-    def get_killer3_idle_fund(self):
-        if self.usdt_balance < 10.0:
-            return 0.0
-        return self.usdt_balance
+    
 
     def execute_killer3_buy(self):
         min_ord = self.get_min_order_size()
@@ -3657,6 +3730,7 @@ class UltraQuantSpotBot:
 
         fee = invest_target * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
         net_invest = invest_target - fee
         sol_amt = net_invest / self.live_price
         self.usdt_balance = round(self.usdt_balance - invest_target, 2)
@@ -3717,6 +3791,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -3847,6 +3922,7 @@ class UltraQuantSpotBot:
 
         fee = target_size * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(True, target_size, max(0.0, fee - (target_size * self.dex_actual_fee_pct))))
         net_invest = target_size - fee
         sol_amt = net_invest / self.live_price
 
@@ -3916,6 +3992,7 @@ class UltraQuantSpotBot:
         if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
             return
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
+        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
         profit = self.apply_profit_split(gross_profit)
         user_return = invested + profit
 
@@ -4111,7 +4188,7 @@ class UltraQuantSpotBot:
                     "invested": trade_amt,
                     "isMacro": False,
                     "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S")
+                    "timestamp": datetime.now(timezone.utc).isoformat()
                 }
                 self.airdrop_positions.append(pos)
                 self.airdrop_last_ref_price = cur_p
@@ -4156,7 +4233,7 @@ class UltraQuantSpotBot:
                                 "invested": trade_amt,
                                 "isMacro": False,
                                 "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S")
+                                "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.airdrop_positions.append(pos)
                             self.airdrop_last_ref_price = cur_p
@@ -4195,7 +4272,7 @@ class UltraQuantSpotBot:
                     "invested": trade_amt,
                     "isMacro": False,
                     "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S")
+                    "timestamp": datetime.now(timezone.utc).isoformat()
                 }
                 self.charity_positions.append(pos)
                 self.charity_last_ref_price = cur_p
@@ -4240,7 +4317,7 @@ class UltraQuantSpotBot:
                                 "invested": trade_amt,
                                 "isMacro": False,
                                 "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S")
+                                "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.charity_positions.append(pos)
                             self.charity_last_ref_price = cur_p
@@ -4319,7 +4396,7 @@ class UltraQuantSpotBot:
 
         self.sync_phase_and_round()
 
-        regular_positions = [p for p in self.active_positions if not p.get("isMacro", False)]
+        
         if self.cooldown_remaining > 0:
             self.latest_signal = {
                 "action": "COOLDOWN",
@@ -5243,6 +5320,9 @@ async def create_claim_voucher(request: Request):
             user_uniq = {}
             team_uniq = {}
             all_uniq = {}
+            v1_l4_eligible = {bot.root_owner_address}
+            user_join_iso = cutoff_prefix
+            team_join_iso = cutoff_prefix
             if isinstance(all_slot_rows, list):
                 for r in all_slot_rows:
                     rw = str(r.get("wallet_address") or "").lower().strip()
@@ -5253,12 +5333,18 @@ async def create_claim_voucher(request: Request):
                         continue
                     sk = f"{rw}_{r.get('program')}_{r.get('level')}"
                     c_val = float(r.get("cost") or 0.0)
+                    if str(r.get("program")) == "V1" and int(r.get("level") or 0) == 4:
+                        v1_l4_eligible.add(rw)
                     if rw and rw != bot.root_owner_address:
                         all_uniq[sk] = c_val
                     if rw == w_lower:
                         user_uniq[sk] = c_val
+                        if act_at and (user_join_iso == cutoff_prefix or act_at[:19] < user_join_iso):
+                            user_join_iso = act_at[:19]
                     elif rw in direct_wallets:
                         team_uniq[sk] = c_val
+                        if act_at and (team_join_iso == cutoff_prefix or act_at[:19] < team_join_iso):
+                            team_join_iso = act_at[:19]
             user_slot_cost = sum(user_uniq.values())
             direct_team_cost = sum(team_uniq.values())
             all_real_cap = round((sum(all_uniq.values()) * 0.80) + bot.owner_real_capital, 2)
@@ -5268,18 +5354,36 @@ async def create_claim_voucher(request: Request):
             return {"error": "No active vault capital"}
         if w_lower == bot.root_owner_address:
             user_cap = bot.owner_real_capital
-            scale_ratio = min(1.0, user_cap / denom) if (user_cap > 0 and denom > 0) else 0.0
         else:
             user_cap = user_slot_cost * 0.80
-            scale_ratio = min(1.0, user_cap / denom) if (user_cap > 0 and denom > 0) else 0.0
-
+        scale_ratio = min(1.0, user_cap / denom) if (user_cap > 0 and denom > 0) else 0.0
         team_cap = direct_team_cost * 0.80
         team_scale = min(1.0, team_cap / denom) if (team_cap > 0 and denom > 0) else 0.0
 
+        user_post_join_pnl = 0.0
+        for tr in bot.trades_history:
+            ord_id = str(tr.get("orderId") or "").upper()
+            e_str = str(tr.get("execType") or "").upper()
+            if ord_id.startswith(("MAN_", "ORD_", "ATL_", "COPY_", "CPOS_", "ID1_", "AIR9_", "CHR10_")) or any(k in e_str for k in ["MANUAL", "AUTO_LOOP", "COPY", "ROUND9_", "ROUND10_"]):
+                continue
+            s_str = str(tr.get("side") or "").upper()
+            if "SELL" not in s_str and "EXIT" not in e_str:
+                continue
+            ts_str = str(tr.get("timestamp") or "")[:19]
+            if ts_str and ts_str < user_join_iso:
+                continue
+            user_post_join_pnl += float(tr.get("profit") or 0.0)
+
+        effective_pool_pnl = min(max(0.0, bot.realized_pnl), max(0.0, user_post_join_pnl)) if user_join_iso > cutoff_prefix else max(0.0, bot.realized_pnl)
         is_global_eligible = (w_lower == bot.root_owner_address) or all(f"{w_lower}_V1_{lvl}" in user_uniq for lvl in [1, 2, 3, 4])
-        verified_user_80 = 0.0 if (w_lower == bot.root_owner_address and bot.owner_real_capital <= 0.0) else round(max(0.0, bot.realized_pnl) * scale_ratio, 6)
+        verified_user_80 = 0.0 if (w_lower == bot.root_owner_address and bot.owner_real_capital <= 0.0) else round(effective_pool_pnl * scale_ratio, 6)
         verified_earned = round(verified_user_80 / 0.80, 6)
-        verified_global_div = round(min(verified_earned * 0.05, max(0.0, bot.global_div_1of10_pool) * scale_ratio), 6) if is_global_eligible else 0.0
+        if w_lower == bot.root_owner_address:
+            verified_global_div = round(max(0.0, bot.global_div_1of10_pool) / max(1, len(v1_l4_eligible)), 6)
+        elif is_global_eligible:
+            verified_global_div = round(min(verified_earned * 0.05, max(0.0, bot.global_div_1of10_pool) * scale_ratio), 6)
+        else:
+            verified_global_div = 0.0
         verified_team_earned = round(max(0.0, bot.upline_9of10_pool) * team_scale, 6)
 
         total_earned_wei = int(round(verified_earned * 10**6)) * 10**12
@@ -5361,25 +5465,23 @@ async def websocket_endpoint(websocket: WebSocket):
                     if sender_wallet and sender_wallet != bot.root_owner_address:
                         slot_ok = await asyncio.to_thread(bot.verify_user_slot_onchain, sender_wallet, prog_code, lvl_num)
                         if slot_ok:
+                            bot.db_loaded = True
                             async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+                                if slot_cost > 0.0:
+                                    await session.post(f"{SUPABASE_URL}/rest/v1/user_activated_slots", json={
+                                        "wallet_address": sender_wallet,
+                                        "program": prog_code,
+                                        "level": lvl_num,
+                                        "cost": slot_cost,
+                                        "activated_at": datetime.now(timezone.utc).isoformat()
+                                    })
                                 real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
                             if real_slots_cap is not None and real_slots_cap > 0.0:
-                                bot.total_user_capital = round(real_slots_cap + bot.owner_real_capital, 2)
+                                bot.total_user_capital = round(max(bot.total_user_capital, real_slots_cap + bot.owner_real_capital), 2)
                             elif slot_cost > 0.0:
                                 bot.total_user_capital = round(bot.total_user_capital + (slot_cost * 0.80), 2)
-                            scalp_active_cost = (
-                                sum(float(p.get("invested", 0.0)) for p in bot.micro_positions)
-                                + sum(float(p.get("invested", 0.0)) for p in bot.killer2_positions)
-                                + sum(float(p.get("invested", 0.0)) for p in bot.killer3_positions)
-                                + sum(float(p.get("invested", 0.0)) for p in bot.hyper_positions)
-                                + sum(float(p.get("invested", 0.0)) for p in bot.singularity_positions)
-                            )
-                            reg_active_cost = sum(float(p.get("invested", 0.0)) for p in bot.active_positions if not p.get("isMacro", False))
-                            total_active_cost = reg_active_cost + scalp_active_cost + bot.macro_vault_invested
-                            bot.usdt_balance = max(0.0, round(bot.total_user_capital + bot.realized_pnl - total_active_cost, 2))
-                            bot.hyper_pool_balance = bot.usdt_balance
-                            bot.singularity_pool_balance = bot.usdt_balance
-                            asyncio.create_task(bot.db_sync_state())
+                            bot.recalc_bot_usdt_balance()
+                            asyncio.create_task(bot.db_sync_state(force=True))
                             bot.check_and_trigger_fund_tiers()
                 elif action == "ADMIN_BOT_BUY":
                     if not is_admin_req:
@@ -5455,6 +5557,54 @@ async def websocket_endpoint(websocket: WebSocket):
                     elif b_target == "SINGULARITY":
                         for p in list(bot.singularity_positions):
                             bot.execute_singularity_sell(p, force=True)
+                elif action == "EDIT_ORDER_PRICE":
+                    if not sock_w:
+                        continue
+                    w_low = sock_w.lower()
+                    o_id = str(msg.get("orderId") or "")
+                    new_p = round(float(msg.get("newPrice", 0.0)), 2)
+                    if o_id and new_p > 0:
+                        for o in bot.wallet_open_orders:
+                            if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
+                                o["price"] = new_p
+                                o["entryPrice"] = new_p
+                                o["limitPrice"] = new_p
+                                o["statusText"] = f"{o.get('orderType', 'LIMIT')} {o.get('side', 'BUY')} @ ${new_p}"
+                                lbl_meta = f"ORD|{o.get('orderType','LIMIT')}|{o.get('side','BUY')}|{o.get('callbackPct',1.0)}|{o.get('activationPrice',new_p)}|{o.get('stopPrice',0.0)}|{new_p}|{1 if o.get('isActivated') else 0}|{w_low}"
+                                asyncio.create_task(bot.db_save_buy({
+                                    "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
+                                    "entryPrice": new_p, "solAmount": float(o.get("solAmount", 0.0)),
+                                    "invested": float(o.get("invested", 0.0)), "isMacro": False, "targetPrice": float(o.get("stopPrice", new_p))
+                                }, {
+                                    "order_id": o_id + "_EDIT", "side": "EDIT", "price": new_p,
+                                    "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"ORDER_EDITED|{w_low}"
+                                }))
+                                break
+                elif action == "SET_TPSL":
+                    if not sock_w:
+                        continue
+                    w_low = sock_w.lower()
+                    o_id = str(msg.get("orderId") or "")
+                    tp_p = round(float(msg.get("tp", 0.0)), 2)
+                    sl_p = round(float(msg.get("sl", 0.0)), 2)
+                    if o_id and (tp_p > 0 or sl_p > 0):
+                        for o in bot.wallet_open_orders:
+                            if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
+                                o["orderType"] = "OCO"
+                                o["limitPrice"] = tp_p
+                                o["stopPrice"] = sl_p
+                                o["activationPrice"] = round(bot.live_price, 2)
+                                o["statusText"] = f"OCO TP ${tp_p} / SL ${sl_p}"
+                                lbl_meta = f"ORD|OCO|{o.get('side','SELL')}|{o.get('callbackPct',1.0)}|{o['activationPrice']}|{sl_p}|{tp_p}|1|{w_low}"
+                                asyncio.create_task(bot.db_save_buy({
+                                    "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
+                                    "entryPrice": float(o.get("entryPrice", bot.live_price)), "solAmount": float(o.get("solAmount", 0.0)),
+                                    "invested": float(o.get("invested", 0.0)), "isMacro": False, "targetPrice": sl_p
+                                }, {
+                                    "order_id": o_id + "_TPSL", "side": "EDIT", "price": tp_p,
+                                    "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"TPSL_UPDATED|{w_low}"
+                                }))
+                                break
                 elif action in ["MANUAL_BUY", "MANUAL_SELL", "CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER", "CANCEL_ORDER"]:
                     if not sock_w:
                         continue
@@ -5657,18 +5807,7 @@ async def self_keep_alive_ping():
                 target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
                 if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
                     bot.total_user_capital = target_total_cap
-                    scalp_cost = (
-                        sum(float(p.get("invested", 0.0)) for p in bot.micro_positions)
-                        + sum(float(p.get("invested", 0.0)) for p in bot.killer2_positions)
-                        + sum(float(p.get("invested", 0.0)) for p in bot.killer3_positions)
-                        + sum(float(p.get("invested", 0.0)) for p in bot.hyper_positions)
-                        + sum(float(p.get("invested", 0.0)) for p in bot.singularity_positions)
-                    )
-                    reg_cost = sum(float(p.get("invested", 0.0)) for p in bot.active_positions if not p.get("isMacro", False))
-                    total_active = reg_cost + scalp_cost + bot.macro_vault_invested
-                    bot.usdt_balance = max(0.0, round(bot.total_user_capital + bot.realized_pnl - total_active, 2))
-                    bot.hyper_pool_balance = bot.usdt_balance
-                    bot.singularity_pool_balance = bot.usdt_balance
+                    bot.recalc_bot_usdt_balance()
                     await bot.db_sync_state()
                     bot.check_and_trigger_fund_tiers()
             if w3_deploy:
@@ -5687,17 +5826,13 @@ async def self_keep_alive_ping():
                 vault_usdt = float(vault_raw) / 1e18
                 users_base = max(0.0, bot.total_user_capital - bot.owner_real_capital)
                 r9_r10_open_inv = sum(float(p.get("invested", 0.0)) for p in (bot.airdrop_positions + bot.charity_positions))
-                reserved_profits = max(0.0, bot.realized_pnl) + bot.upline_9of10_pool + bot.global_div_1of10_pool + bot.owner_profit_5pct_pool + bot.airdrop_5pct_pool + bot.charity_5pct_pool + r9_r10_open_inv
-                extra_owner = round(vault_usdt - users_base - reserved_profits, 2)
+                reserved_profits = max(0.0, bot.realized_pnl) + bot.upline_9of10_pool + bot.global_div_1of10_pool + bot.owner_profit_5pct_pool + bot.airdrop_5pct_pool + bot.charity_5pct_pool + bot.owner_fee_pool + r9_r10_open_inv
+                extra_owner = round((vault_usdt + bot.invested_amount + bot.macro_vault_invested) - users_base - reserved_profits, 2)
                 if extra_owner >= 10.0 and extra_owner > (bot.owner_real_capital + 0.5):
                     added_owner = round(extra_owner - bot.owner_real_capital, 2)
                     bot.owner_real_capital = extra_owner
                     bot.total_user_capital = round(bot.total_user_capital + added_owner, 2)
-                    bot.usdt_balance = round(bot.usdt_balance + added_owner, 2)
-                    bot.hyper_pool_balance = bot.usdt_balance
-                    bot.singularity_pool_balance = bot.usdt_balance
-                    bot.showcase_positions.clear()
-                    bot.showcase_trades_history.clear()
+                    bot.recalc_bot_usdt_balance()
                     await bot.db_sync_state()
                     bot.check_and_trigger_fund_tiers()
         except Exception:
@@ -5727,8 +5862,6 @@ async def reset_fresh_contract_state(key: str = ""):
     bot.singularity_positions = []
     bot.airdrop_positions = []
     bot.charity_positions = []
-    bot.showcase_positions = []
-    bot.showcase_trades_history = []
     bot.trades_history = []
     bot.spot_trades_history = []
     bot.micro_trades_history = []
@@ -5916,9 +6049,9 @@ async def deploy_all_system(admin_key: str = ""):
             "ShineVault": shine_vault_address
         },
         "links": {
-            "MockUSDT_BscScan": f"https://testnet.bscscan.com/address/{mock_usdt_address}",
-            "ShineCore_BscScan": f"https://testnet.bscscan.com/address/{shine_core_address}",
-            "ShineVault_BscScan": f"https://testnet.bscscan.com/address/{shine_vault_address}"
+            "MockUSDT_BscScan": f"{BSCSCAN_BASE}/address/{mock_usdt_address}",
+            "ShineCore_BscScan": f"{BSCSCAN_BASE}/address/{shine_core_address}",
+            "ShineVault_BscScan": f"{BSCSCAN_BASE}/address/{shine_vault_address}"
         }
     }
 
