@@ -5819,39 +5819,39 @@ async def self_keep_alive_ping():
         if not getattr(bot, "is_standby_backup", False):
             try:
                 async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
-                real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
-                if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
-                    bot.total_user_capital = target_total_cap
-                    bot.recalc_bot_usdt_balance()
-                    await bot.db_sync_state()
-                    bot.check_and_trigger_fund_tiers()
-            if w3_deploy:
-                for w_conn in list(set(manager.connection_wallets.values())):
-                    if Web3.is_address(w_conn):
-                        bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
-                        bot.recalc_manual_balance(w_conn)
-                if bot.connected_wallet_address:
-                    bal_now = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.connected_wallet_address)
-                    bot.wallet_onchain_usdt = bal_now
-                    bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
-                    bot.recalc_manual_balance()
-                erc20_abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
-                usdt_c = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.bsc_usdt_address), abi=erc20_abi)
-                vault_raw = await asyncio.to_thread(usdt_c.functions.balanceOf(Web3.to_checksum_address(bot.shine_vault_address)).call)
-                vault_usdt = float(vault_raw) / 1e18
-                users_base = max(0.0, bot.total_user_capital - bot.owner_real_capital)
-                r9_r10_open_inv = sum(float(p.get("invested", 0.0)) for p in (bot.airdrop_positions + bot.charity_positions))
-                reserved_profits = max(0.0, bot.realized_pnl) + bot.upline_9of10_pool + bot.global_div_1of10_pool + bot.owner_profit_5pct_pool + bot.airdrop_5pct_pool + bot.charity_5pct_pool + bot.owner_fee_pool + r9_r10_open_inv
-                extra_owner = round((vault_usdt + bot.invested_amount + bot.macro_vault_invested) - users_base - reserved_profits, 2)
-                if extra_owner >= 10.0 and extra_owner > (bot.owner_real_capital + 0.5):
-                    added_owner = round(extra_owner - bot.owner_real_capital, 2)
-                    bot.owner_real_capital = extra_owner
-                    bot.total_user_capital = round(bot.total_user_capital + added_owner, 2)
-                    bot.recalc_bot_usdt_balance()
-                    await bot.db_sync_state()
-                    bot.check_and_trigger_fund_tiers()
-        except Exception:
+                    real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
+                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
+                    if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
+                        bot.total_user_capital = target_total_cap
+                        bot.recalc_bot_usdt_balance()
+                        await bot.db_sync_state()
+                        bot.check_and_trigger_fund_tiers()
+                if w3_deploy:
+                    for w_conn in list(set(manager.connection_wallets.values())):
+                        if Web3.is_address(w_conn):
+                            bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
+                            bot.recalc_manual_balance(w_conn)
+                    if bot.connected_wallet_address:
+                        bal_now = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.connected_wallet_address)
+                        bot.wallet_onchain_usdt = bal_now
+                        bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
+                        bot.recalc_manual_balance()
+                    erc20_abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
+                    usdt_c = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.bsc_usdt_address), abi=erc20_abi)
+                    vault_raw = await asyncio.to_thread(usdt_c.functions.balanceOf(Web3.to_checksum_address(bot.shine_vault_address)).call)
+                    vault_usdt = float(vault_raw) / 1e18
+                    users_base = max(0.0, bot.total_user_capital - bot.owner_real_capital)
+                    r9_r10_open_inv = sum(float(p.get("invested", 0.0)) for p in (bot.airdrop_positions + bot.charity_positions))
+                    reserved_profits = max(0.0, bot.realized_pnl) + bot.upline_9of10_pool + bot.global_div_1of10_pool + bot.owner_profit_5pct_pool + bot.airdrop_5pct_pool + bot.charity_5pct_pool + bot.owner_fee_pool + r9_r10_open_inv
+                    extra_owner = round((vault_usdt + bot.invested_amount + bot.macro_vault_invested) - users_base - reserved_profits, 2)
+                    if extra_owner >= 10.0 and extra_owner > (bot.owner_real_capital + 0.5):
+                        added_owner = round(extra_owner - bot.owner_real_capital, 2)
+                        bot.owner_real_capital = extra_owner
+                        bot.total_user_capital = round(bot.total_user_capital + added_owner, 2)
+                        bot.recalc_bot_usdt_balance()
+                        await bot.db_sync_state()
+                        bot.check_and_trigger_fund_tiers()
+            except Exception:
                 pass
             if getattr(bot, "db_loaded", False):
                 await bot.db_sync_state(force=True)
