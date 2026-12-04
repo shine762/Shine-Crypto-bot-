@@ -683,64 +683,49 @@ class UltraQuantSpotBot:
             "tradesHistory": self.showcase_trades_history
         }
 
-        def get_active_bot_count(self, capital=None):
+    def get_active_bot_count(self, capital=None):
         cap = capital if capital is not None else self.total_user_capital
-        if cap >= 400.0:
+        if cap >= 500.0:
             return 6
         if cap >= 300.0:
             return 5
         if cap >= 80.0:
             return 4
-        if cap >= 48.0:
+        if cap >= 60.0:
             return 3
-        if cap >= 24.0:
+        if cap >= 40.0:
             return 2
         return 1
 
     def get_min_order_size(self, capital=None):
         cap = capital if capital is not None else self.total_user_capital
-        if cap < 300.0:
+        if cap < 50.0:
+            return 5.0
+        if cap < 200.0:
             return 8.0
-        return round(max(8.0, cap / 36.0), 2)
+        return 10.0
 
     def get_round_eligible_pct(self, round_num):
-        elig_map = {1: 0.12, 2: 0.15, 3: 0.20, 4: 0.28, 5: 0.40, 6: 0.60, 7: 0.80, 8: 1.00}
+        elig_map = {1: 0.02, 2: 0.06, 3: 0.12, 4: 0.20, 5: 0.30, 6: 0.50, 7: 0.75, 8: 1.00}
         return elig_map.get(round_num, 0.0)
-
-    def get_bot_slot_allocation(self, bot_key, capital=None):
-        cap = capital if capital is not None else self.total_user_capital
-        if cap < 24.0:
-            weights = {"HOME": 1, "MICRO": 0, "KILLER2": 0, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 48.0:
-            weights = {"HOME": 2, "MICRO": 1, "KILLER2": 0, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 80.0:
-            weights = {"HOME": 2, "MICRO": 2, "KILLER2": 2, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 300.0:
-            weights = {"HOME": 3, "MICRO": 3, "KILLER2": 2, "KILLER3": 2, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 400.0:
-            weights = {"HOME": 6, "MICRO": 6, "KILLER2": 4, "KILLER3": 4, "HYPER": 4, "SINGULARITY": 0}
-        else:
-            weights = {"HOME": 5, "MICRO": 5, "KILLER2": 4, "KILLER3": 4, "HYPER": 3, "SINGULARITY": 3}
-        total_slots = max(1, sum(weights.values()))
-        bot_slots = min(24, weights.get(bot_key, 1))
-        min_ord = self.get_min_order_size(cap)
-        trade_size = round(max(min_ord, cap / max(10, total_slots)), 2)
-        bot_fund = round(trade_size * bot_slots, 2)
-        return {"slots": bot_slots, "size": trade_size, "bot_fund": bot_fund}
 
     def get_tier_config(self, capital=None):
         cap = capital if capital is not None else self.total_user_capital
         cur_r = getattr(self, "active_round", 1)
         active_bots = self.get_active_bot_count(cap)
-        min_ord = self.get_min_order_size(cap)
-        total_slots = 1 if cap < 24.0 else (3 if cap < 48.0 else (6 if cap < 80.0 else (10 if cap < 200.0 else (20 if cap < 300.0 else 24))))
-        size_mult = getattr(self, "quant_size_mult", 1.0)
-        base_sz = max(min_ord, round(cap / max(10, total_slots), 2))
-        trade_size = round(max(min_ord, base_sz * (size_mult if cap >= 240.0 else 1.0)), 2)
         bot_total_fund = round(cap / active_bots, 2)
-        slots_per_bot = min(24, max(1, int(bot_total_fund // trade_size)))
+        min_ord = self.get_min_order_size(cap)
+        max_slots_by_fund = max(1, int(bot_total_fund // min_ord)) if bot_total_fund >= min_ord else 1
+        slots_per_bot = max_slots_by_fund
         elig_pct = self.get_round_eligible_pct(cur_r)
         round_total_fund = round(cap * elig_pct, 2)
+        size_mult = getattr(self, "quant_size_mult", 1.0)
+        target_grid_splits = max(10.0, active_bots * 10.0)
+        if cap < 240.0:
+            trade_size = round(min(bot_total_fund, max(min_ord, min_ord * size_mult)), 2)
+        else:
+            base_sz = min(bot_total_fund / 10.0, round_total_fund / target_grid_splits)
+            trade_size = round(max(min_ord, min(bot_total_fund / 8.0, base_sz * size_mult)), 2)
         return {"slots": slots_per_bot, "size": trade_size, "net_fund": round_total_fund, "bot_fund": bot_total_fund}
 
     def check_and_trigger_fund_tiers(self):
@@ -748,17 +733,17 @@ class UltraQuantSpotBot:
             return
         fund = self.total_user_capital
         min_ord = self.get_min_order_size(fund)
-        if fund >= 8.0 and len(self.active_positions) == 0 and self.home_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_buy(is_sub_trade=False)
-        if fund >= 24.0 and len(self.micro_positions) == 0 and self.micro_last_ref_price <= 0 and self.usdt_balance >= min_ord:
+        if fund >= 10.0 and len(self.micro_positions) == 0 and self.micro_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_micro_buy()
-        if fund >= 48.0 and len(self.killer2_positions) == 0 and self.killer2_last_ref_price <= 0 and self.usdt_balance >= min_ord:
+        if fund >= 40.0 and len(self.active_positions) == 0 and self.home_last_ref_price <= 0 and self.usdt_balance >= min_ord:
+            self.execute_buy(is_sub_trade=False)
+        if fund >= 60.0 and len(self.killer2_positions) == 0 and self.killer2_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_killer2_buy()
         if fund >= 80.0 and len(self.killer3_positions) == 0 and self.killer3_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_killer3_buy()
         if fund >= 300.0 and len(self.hyper_positions) == 0 and self.hyper_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_hyper_buy()
-        if fund >= 400.0 and len(self.singularity_positions) == 0 and self.singularity_last_ref_price <= 0 and self.usdt_balance >= min_ord:
+        if fund >= 500.0 and len(self.singularity_positions) == 0 and self.singularity_last_ref_price <= 0 and self.usdt_balance >= min_ord:
             self.execute_singularity_buy()
 
     def fetch_onchain_registered_members(self):
@@ -1691,7 +1676,7 @@ class UltraQuantSpotBot:
         alloc_pct = self.round_allocations.get(self.active_round, 0.20) * 100.0
         combined_entry = (all_invested / all_sol) if all_sol > 0 else 0.0
 
-                def calc_bot_ts_state(pos_list, rules, floor_mult):
+        def calc_bot_ts_state(pos_list, rules, floor_mult):
             if not pos_list or self.live_price <= 0:
                 return 0.0, 0.0, "IDLE"
             lead_pos = min(pos_list, key=lambda p: float(p.get("entryPrice", self.live_price)))
@@ -1699,13 +1684,13 @@ class UltraQuantSpotBot:
             p_peak = max(float(lead_pos.get("ts_high", p_entry)), self.live_price)
             gain_pct = (p_peak - p_entry) / p_entry if p_entry > 0 else 0.0
             pb_pct = 0.0
-            stg = "ARMED"
+            stg = "IDLE"
             for g_req, pb_val, s_title in rules:
                 if gain_pct >= g_req:
                     pb_pct = pb_val
                     stg = s_title
                     break
-            stop_val = max(round(p_entry * floor_mult, 2), round(p_peak * (1.0 - pb_pct), 2)) if pb_pct > 0.0 else round(p_entry * floor_mult, 2)
+            stop_val = max(round(p_entry * floor_mult, 2), round(p_peak * (1.0 - pb_pct), 2)) if pb_pct > 0.0 else 0.0
             return round(p_peak, 2), stop_val, stg
 
         h_ts_h, h_ts_l, h_stg = calc_bot_ts_state(self.hyper_positions, [(0.0320, 0.0038, "STAGE_3"), (0.0210, 0.0028, "STAGE_2"), (0.0120, 0.0020, "STAGE_1")], 1.0085)
@@ -2318,17 +2303,10 @@ class UltraQuantSpotBot:
                 sub["activeSlots"] = len(positions)
                 invested = float(pos_to_close.get("invested", 10.0))
                 sol_amt = float(pos_to_close.get("solAmount", 0.0))
-                                gross = sol_amt * exit_price
+                gross = sol_amt * exit_price
                 fee = gross * self.taker_fee_pct
-                owner_fee = round(max(0.0, fee - (gross * self.dex_actual_fee_pct)), 6)
-                self.owner_fee_pool = round(self.owner_fee_pool + owner_fee, 6)
                 net_ret = gross - fee
-                gross_profit = round(net_ret - invested, 4)
-                owner_share = round(gross_profit * 0.10, 4) if gross_profit > 0 else 0.0
-                if owner_share > 0:
-                    self.owner_profit_5pct_pool = round(self.owner_profit_5pct_pool + owner_share, 6)
-                    asyncio.create_task(self.db_save_global_div_state())
-                profit = round(gross_profit - owner_share, 4)
+                profit = round(net_ret - invested, 4)
                 sub_w = str(sub.get("wallet") or "").lower()
                 sub["availableReserve"] = round(float(sub.get("availableReserve", 0.0)) + invested, 2)
                 sub["realizedPnl"] = round(float(sub.get("realizedPnl", 0.0)) + profit, 4)
@@ -4390,17 +4368,17 @@ class UltraQuantSpotBot:
         except Exception:
             pass
 
-        def update_commodity_market_tick(self):
+    def update_commodity_market_tick(self):
         now_ts = datetime.now(timezone.utc).timestamp()
-        if (now_ts - self.commodity_last_tick_ts) < 15.0:
+        if (now_ts - self.commodity_last_tick_ts) < 4.0:
             return
         self.commodity_last_tick_ts = now_ts
         for prod in self.commodity_products:
             base = float(prod["basePrice"])
             cur = float(prod["currentPrice"])
-            drift = -0.0005 if cur > base else 0.0002
-            step_pct = random.uniform(-0.0035, 0.0032) + drift
-            new_p = max(base * 0.65, min(base * 1.25, cur * (1.0 + step_pct)))
+            revert_pull = ((base - cur) / base) * 0.04
+            step_pct = random.uniform(-0.004, 0.004) + revert_pull
+            new_p = max(base * 0.75, min(base * 1.35, cur * (1.0 + step_pct)))
             prod["currentPrice"] = round(new_p, 4)
             prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
             if prod["currentPrice"] > prod["high24h"]:
