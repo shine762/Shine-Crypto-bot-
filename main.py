@@ -16,7 +16,8 @@ IS_MAINNET = (NETWORK_MODE == "MAINNET")
 MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 DEFAULT_RPC_URL = "https://bsc-dataseed.binance.org/" if IS_MAINNET else "https://bsc-testnet-rpc.publicnode.com"
 DEFAULT_USDT_ADDR = "0x55d398326f99059fF775485246999027B3197955" if IS_MAINNET else "0xA4022172e561028ee946837B05CdAE7f0b065e31"
-DEFAULT_ROUTER_ADDR = "0x10ED43C718714eb63d5aA57B78B54704E256024E" if IS_MAINNET else "0xD99D1c33F9fC3444f8101754aBC46c52416550D1"
+DEFAULT_ROUTER_ADDR = "0x1b81D678ffb9C0263b24A97847620C99d213eB14"
+DEFAULT_QUOTER_V2_ADDR = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 DEFAULT_WBNB_ADDR = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" if IS_MAINNET else "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd"
 DEFAULT_TARGET_TOKEN = "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF" if IS_MAINNET else DEFAULT_WBNB_ADDR
 BSCSCAN_BASE = "https://bscscan.com" if IS_MAINNET else "https://testnet.bscscan.com"
@@ -114,7 +115,7 @@ class UltraQuantSpotBot:
         self.http_session = None
         self.last_db_sync_ts = 0.0
         self.taker_fee_pct = 0.001
-        self.dex_actual_fee_pct = 0.0005
+        self.dex_actual_fee_pct = 0.0006
         self.owner_fee_pool = 0.0
         self.owner_shine_fee_pool = 0.0
         self.owner_profit_5pct_pool = 0.0
@@ -147,6 +148,7 @@ class UltraQuantSpotBot:
         self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x68b721ca5860A8d45e2B3522Ef6967479D7c6A7E")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
+        self.bsc_pancake_quoter = os.environ.get("BSC_PANCAKE_QUOTER", DEFAULT_QUOTER_V2_ADDR)
         self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
@@ -414,11 +416,15 @@ class UltraQuantSpotBot:
                 {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
             ]
-            router_abi = [
-                {"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}
+            quoter_cs = Web3.to_checksum_address(self.bsc_pancake_quoter)
+            wbnb_cs = Web3.to_checksum_address(self.bsc_wbnb_address)
+            quoter_abi = [
+                {"inputs": [{"components": [{"internalType": "address", "name": "tokenIn", "type": "address"}, {"internalType": "address", "name": "tokenOut", "type": "address"}, {"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "uint24", "name": "fee", "type": "uint24"}, {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"}], "internalType": "struct IQuoterV2.QuoteExactInputSingleParams", "name": "params", "type": "tuple"}], "name": "quoteExactInputSingle", "outputs": [{"internalType": "uint256", "name": "amountOut", "type": "uint256"}, {"internalType": "uint160", "name": "sqrtPriceX96After", "type": "uint160"}, {"internalType": "uint32", "name": "initializedTicksCrossed", "type": "uint32"}, {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"}], "stateMutability": "nonpayable", "type": "function"},
+                {"inputs": [{"internalType": "bytes", "name": "path", "type": "bytes"}, {"internalType": "uint256", "name": "amountIn", "type": "uint256"}], "name": "quoteExactInput", "outputs": [{"internalType": "uint256", "name": "amountOut", "type": "uint256"}, {"internalType": "uint160[]", "name": "sqrtPriceX96AfterList", "type": "uint160[]"}, {"internalType": "uint32[]", "name": "initializedTicksCrossedList", "type": "uint32[]"}, {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"}], "stateMutability": "nonpayable", "type": "function"}
             ]
             vault_abi = [
-                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwap", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
+                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint24", "name": "_fee", "type": "uint24"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwap", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "bytes", "name": "_path", "type": "bytes"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwapMulti", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
             ]
             in_contract = w3_deploy.eth.contract(address=token_in, abi=erc20_abi)
             try:
@@ -434,20 +440,61 @@ class UltraQuantSpotBot:
                 if vault_bal_wei <= owner_fee_wei:
                     return {"status": "INSUFFICIENT_VAULT_BAL", "txHash": ""}
                 amount_in_wei = vault_bal_wei - owner_fee_wei
-            router_c = w3_deploy.eth.contract(address=router_cs, abi=router_abi)
-            amounts = router_c.functions.getAmountsOut(amount_in_wei, [token_in, token_out]).call()
-            min_out_wei = max(1, int(amounts[-1] * (10000 - self.dex_slippage_bps) // 10000))
+            quoter_c = w3_deploy.eth.contract(address=quoter_cs, abi=quoter_abi)
+            best_out = 0
+            best_mode = None
+            best_fee = 500
+            best_path = b""
+            for fee_tier in (100, 500, 2500):
+                try:
+                    q_res = quoter_c.functions.quoteExactInputSingle((token_in, token_out, amount_in_wei, fee_tier, 0)).call()
+                    q_out = int(q_res[0])
+                    if q_out > best_out:
+                        best_out = q_out
+                        best_mode = "SINGLE"
+                        best_fee = fee_tier
+                except Exception:
+                    pass
+            if token_in.lower() != wbnb_cs.lower() and token_out.lower() != wbnb_cs.lower():
+                in_bytes = bytes.fromhex(token_in[2:])
+                mid_bytes = bytes.fromhex(wbnb_cs[2:])
+                out_bytes = bytes.fromhex(token_out[2:])
+                hop_pairs = ((100, 500), (500, 500), (100, 2500), (500, 2500)) if is_buy else ((500, 100), (500, 500), (2500, 100), (2500, 500))
+                for f1, f2 in hop_pairs:
+                    try:
+                        packed = in_bytes + int(f1).to_bytes(3, "big") + mid_bytes + int(f2).to_bytes(3, "big") + out_bytes
+                        q_res = quoter_c.functions.quoteExactInput(packed, amount_in_wei).call()
+                        q_out = int(q_res[0])
+                        if q_out > best_out:
+                            best_out = q_out
+                            best_mode = "MULTI"
+                            best_path = packed
+                    except Exception:
+                        pass
+            if best_out <= 0 or not best_mode:
+                self.last_dex_error = "No V3 liquidity quote"
+                return {"status": "NO_V3_QUOTE", "txHash": ""}
+            min_out_wei = max(1, int(best_out * (10000 - self.dex_slippage_bps) // 10000))
             vault_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_abi)
             deadline = int(time.time()) + 180
+            min_gwei = "0.1" if IS_MAINNET else "1"
             with tx_nonce_lock:
                 nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
-                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei("3", "gwei"))
-                tx = vault_c.functions.executeVaultSwap(
-                    router_cs, token_in, token_out, amount_in_wei, min_out_wei, owner_fee_wei, deadline
-                ).build_transaction({
+                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
+                if best_mode == "MULTI":
+                    fn_call = vault_c.functions.executeVaultSwapMulti(
+                        router_cs, token_in, token_out, best_path, amount_in_wei, min_out_wei, owner_fee_wei, deadline
+                    )
+                    gas_limit = 460000
+                else:
+                    fn_call = vault_c.functions.executeVaultSwap(
+                        router_cs, token_in, token_out, best_fee, amount_in_wei, min_out_wei, owner_fee_wei, deadline
+                    )
+                    gas_limit = 340000
+                tx = fn_call.build_transaction({
                     "from": acct.address,
                     "nonce": nonce,
-                    "gas": 380000,
+                    "gas": gas_limit,
                     "gasPrice": gas_price,
                     "chainId": w3_deploy.eth.chain_id
                 })
@@ -6057,6 +6104,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     err_msg = await bot.create_advanced_order(msg)
                     if err_msg:
                         await websocket.send_text(json.dumps({"tradeError": err_msg}))
+                    else:
+                        bot.recalc_manual_balance(sock_w)
+                        await websocket.send_text(json.dumps(bot.get_state(sock_w)))
                 elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
                     if not sock_w:
                         continue
@@ -6430,38 +6480,22 @@ async def deploy_all_system(admin_key: str = ""):
         pass
 
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{GITHUB_BASE}/MockUSDT.sol") as r:
-            mock_code = await r.text()
         async with session.get(f"{GITHUB_BASE}/ShineCore.sol") as r:
+            if r.status != 200:
+                return {"status": "ERROR", "message": f"Failed to fetch ShineCore.sol (HTTP {r.status})"}
             core_code = await r.text()
-        async with session.get(f"{GITHUB_BASE}/ShineVault.sol") as r:
-            vault_code = await r.text()
 
-    with open("MockUSDT.sol", "w") as f:
-        f.write(mock_code)
     with open("ShineCore.sol", "w") as f:
         f.write(core_code)
-    with open("ShineVault.sol", "w") as f:
-        f.write(vault_code)
 
-    compiled = solcx.compile_files(["MockUSDT.sol", "ShineCore.sol", "ShineVault.sol"], solc_version='0.8.20')
+    compiled = solcx.compile_files(["ShineCore.sol"], solc_version='0.8.20', optimize=True, optimize_runs=200)
 
-    mock_interface = next(v for k, v in compiled.items() if k.endswith(":MockUSDT"))
     core_interface = next(v for k, v in compiled.items() if k.endswith(":ShineCore"))
     vault_interface = next(v for k, v in compiled.items() if k.endswith(":ShineVault"))
 
-    gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei('5', 'gwei'))
-
-    mock_contract = w3_deploy.eth.contract(abi=mock_interface['abi'], bytecode=mock_interface['bin'])
-    nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
-    tx_mock = mock_contract.constructor().build_transaction({
-        'from': sender,
-        'nonce': nonce,
-        'gas': 3000000,
-        'gasPrice': gas_price
-    })
-    _, receipt_mock = send_signed_tx(tx_mock, deployer_key)
-    mock_usdt_address = receipt_mock.contractAddress
+    min_dep_gwei = '0.2' if IS_MAINNET else '3'
+    gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_dep_gwei, 'gwei'))
+    mock_usdt_address = Web3.to_checksum_address(bot.bsc_usdt_address)
 
     core_contract = w3_deploy.eth.contract(abi=core_interface['abi'], bytecode=core_interface['bin'])
     nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
