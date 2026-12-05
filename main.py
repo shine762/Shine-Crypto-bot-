@@ -300,22 +300,43 @@ class UltraQuantSpotBot:
         return False
 
     def fetch_wallet_usdt_balance(self, wallet_addr):
-        if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
+        if not wallet_addr or not Web3.is_address(wallet_addr):
             return 0.0
-        try:
-            erc20_abi = [
-                {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"}
-            ]
-            usdt_c = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.bsc_usdt_address), abi=erc20_abi)
-            raw_bal = usdt_c.functions.balanceOf(Web3.to_checksum_address(wallet_addr)).call()
+        erc20_abi = [
+            {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+            {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"}
+        ]
+        rpc_list = []
+        if w3_deploy:
+            rpc_list.append(w3_deploy)
+        fallback_urls = [
+            "https://bsc-dataseed.binance.org/",
+            "https://bsc-rpc.publicnode.com"
+        ] if IS_MAINNET else [
+            "https://bsc-testnet-rpc.publicnode.com",
+            "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
+            "https://data-seed-prebsc-2-s1.bnbchain.org:8545",
+            "https://data-seed-prebsc-1-s2.bnbchain.org:8545"
+        ]
+        for u in fallback_urls:
             try:
-                dec = int(usdt_c.functions.decimals().call())
+                rpc_list.append(Web3(Web3.HTTPProvider(u, request_kwargs={"timeout": 8})))
             except Exception:
-                dec = 18
-            return round(float(raw_bal) / (10 ** dec), 2)
-        except Exception:
-            return self.wallet_onchain_usdt
+                pass
+        cs_addr = Web3.to_checksum_address(wallet_addr)
+        cs_usdt = Web3.to_checksum_address(self.bsc_usdt_address)
+        for client in rpc_list:
+            try:
+                usdt_c = client.eth.contract(address=cs_usdt, abi=erc20_abi)
+                raw_bal = usdt_c.functions.balanceOf(cs_addr).call()
+                try:
+                    dec = int(usdt_c.functions.decimals().call())
+                except Exception:
+                    dec = 18
+                return round(float(raw_bal) / (10 ** dec), 2)
+            except Exception:
+                continue
+        return 0.0
 
     def fetch_wallet_usdt_balance_exact(self, wallet_addr):
         if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
@@ -2232,15 +2253,15 @@ class UltraQuantSpotBot:
     def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr=""):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         if not w_low:
-            return
+            return "Wallet address required."
         target_price = self.live_price if order_type == "MARKET" or limit_price <= 0 else limit_price
         if amount_usdt <= 0 or target_price <= 0:
-            return
+            return "Invalid order amount or live SOL price unavailable."
         avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
         if avail_bal < amount_usdt:
             amount_usdt = avail_bal
         if amount_usdt <= 0:
-            return
+            return "Insufficient USDT balance on backend for this wallet." 
         fee = amount_usdt * self.taker_fee_pct
         net_invest = amount_usdt - fee
         sol_bought = net_invest / target_price
@@ -2431,7 +2452,42 @@ class UltraQuantSpotBot:
         user_net_profit = round(net_value - cost_basis, 4)
 
         if pos_id:
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
+            if sold_sol < total_sol and len(target_positions) == 1:
+                orig = target_positions[0]
+                rem_sol = round(total_sol - sold_sol, 4)
+                rem_inv = round(total_invested - cost_basis, 2)
+                self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
+                if rem_sol > 0:
+                    rem_pos = {
+                        "id": "MAN_" + str(uuid.uuid4())[:6],
+                        "wallet": w_low,
+                        "round": 0,
+                        "subTrade": 0,
+                        "label": "WALLET REMAINING HOLDING",
+                        "side": "BUY",
+                        "entryPrice": round(rem_inv / rem_sol, 2) if rem_sol > 0 else round(float(orig.get("entryPrice", self.live_price)), 2),
+                        "solAmount": rem_sol,
+                        "invested": rem_inv,
+                        "orderType": orig.get("orderType", "MARKET"),
+                        "isManualWallet": True,
+                        "status": "FILLED",
+                        "timestamp": datetime.now(timezone.utc).isoformat()
+                    }
+                    self.wallet_active_positions.append(rem_pos)
+                    db_rem = dict(rem_pos)
+                    db_rem["label"] = f"WALLET REMAINING HOLDING|{w_low}"
+                    asyncio.create_task(self.db_save_buy(db_rem, {
+                        "order_id": rem_pos["id"] + "_REM",
+                        "side": "BUY",
+                        "price": rem_pos["entryPrice"],
+                        "sol_amount": rem_sol,
+                        "fee": 0.0,
+                        "profit": 0.0,
+                        "round": 0,
+                        "exec_type": f"REMAINING_HOLDING|{w_low}"
+                    }))
+            else:
+                self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
         elif sold_sol >= total_sol:
             self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() != w_low]
         else:
@@ -2663,10 +2719,10 @@ class UltraQuantSpotBot:
 
         if o_type == "MARKET":
             if side == "BUY":
-                self.execute_manual_buy(amt, "MARKET", self.live_price, w_low)
+                return self.execute_manual_buy(amt, "MARKET", self.live_price, w_low)
             else:
                 self.execute_manual_sell(pos_id=None, sell_amount_sol=amt, wallet_addr=w_low)
-            return
+            return None
 
         initial_cur_p = round(self.live_price, 2)
         trig_target_p = round(float(ord_data.get("stopPrice", 0.0)), 2)
@@ -2683,7 +2739,7 @@ class UltraQuantSpotBot:
         if side == "BUY":
             avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
             if avail_bal < amt or amt <= 0 or exact_order_price <= 0:
-                return
+                return f"Insufficient USDT or invalid price (Avail: ${avail_bal:.2f}, Req: ${amt:.2f})." 
             sol_qty = round(amt / exact_order_price, 4)
             inv_amt = amt
         else:
@@ -2695,7 +2751,7 @@ class UltraQuantSpotBot:
             user_pos_list = [p for p in list(self.wallet_active_positions) if str(p.get("wallet") or "").lower() == w_low]
             total_avail_sol = sum(float(p.get("solAmount", 0.0)) for p in user_pos_list)
             if sol_qty <= 0 or total_avail_sol <= 0:
-                return
+                return "Insufficient SOL balance available to sell." 
             if round(sol_qty, 4) > round(total_avail_sol, 4):
                 sol_qty = round(total_avail_sol, 4)
             rem_to_lock = sol_qty
@@ -5391,8 +5447,12 @@ async def get_airdrop_data(wallet: str):
     onchain_shine = await asyncio.to_thread(fetch_onchain_shine_balance, w_lower)
     if w_lower in airdrop_user_store:
         obj = dict(airdrop_user_store[w_lower])
-        if onchain_shine > 0:
-            obj["shineBalance"] = onchain_shine
+        prev_onchain = float(obj.get("lastOnchainShine", onchain_shine))
+        delta_onchain = round(onchain_shine - prev_onchain, 4)
+        if abs(delta_onchain) > 0.0001 and onchain_shine > 0:
+            obj["shineBalance"] = max(0.0, round(float(obj.get("shineBalance", 0.0)) + delta_onchain, 4))
+            obj["lastOnchainShine"] = onchain_shine
+            airdrop_user_store[w_lower] = obj
         return obj
     try:
         async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
@@ -5404,9 +5464,18 @@ async def get_airdrop_data(wallet: str):
                         lbl = str(row.get("label") or "")
                         extra = json.loads(lbl) if lbl.startswith("{") else {}
                         stored_bal = float(row.get("invested") or 0.0)
+                        prev_onchain = extra.get("lastOnchainShine", None)
+                        if prev_onchain is None:
+                            eff_bal = stored_bal if (stored_bal > 0 or len(extra.get("ordersHistory", [])) > 0) else onchain_shine
+                            saved_onchain = onchain_shine
+                        else:
+                            delta_onchain = round(onchain_shine - float(prev_onchain), 4)
+                            eff_bal = max(0.0, round(stored_bal + delta_onchain, 4)) if (abs(delta_onchain) > 0.0001 and onchain_shine > 0) else stored_bal
+                            saved_onchain = onchain_shine if onchain_shine > 0 else float(prev_onchain)
                         obj = {
                             "success": True,
-                            "shineBalance": onchain_shine if onchain_shine > 0 else stored_bal,
+                            "shineBalance": eff_bal,
+                            "lastOnchainShine": saved_onchain,
                             "holdings": extra.get("holdings", []),
                             "ordersHistory": extra.get("ordersHistory", []),
                             "realizedProfit": float(row.get("sol_amount") or 0.0),
@@ -5416,7 +5485,7 @@ async def get_airdrop_data(wallet: str):
                         return obj
     except Exception:
         pass
-    return {"success": True, "shineBalance": onchain_shine, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
+    return {"success": True, "shineBalance": onchain_shine, "lastOnchainShine": onchain_shine, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
 
 async def persist_airdrop_user(w_lower, obj):
     airdrop_user_store[w_lower] = obj
@@ -5426,7 +5495,7 @@ async def persist_airdrop_user(w_lower, obj):
                 "id": f"AIR_{w_lower}",
                 "round": 0,
                 "sub_trade": 0,
-                "label": json.dumps({"holdings": obj.get("holdings", []), "ordersHistory": obj.get("ordersHistory", [])[:100]}),
+                "label": json.dumps({"holdings": obj.get("holdings", []), "ordersHistory": obj.get("ordersHistory", [])[:100], "lastOnchainShine": float(obj.get("lastOnchainShine", 0.0))}),
                 "entry_price": float(obj.get("profit24h", 0.0)),
                 "sol_amount": float(obj.get("realizedProfit", 0.0)),
                 "invested": float(obj.get("shineBalance", 0.0)),
@@ -5793,9 +5862,12 @@ async def websocket_endpoint(websocket: WebSocket):
                     if w_req:
                         manager.set_wallet(websocket, w_req)
                         sock_w = w_req
-                        if Web3.is_address(w_req) and w_req.lower() not in bot.wallet_usdt_map:
+                        if Web3.is_address(w_req) and bot.wallet_usdt_map.get(w_req.lower(), 0.0) <= 0.0:
                             bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
-                            bot.wallet_usdt_map[w_req.lower()] = bal_fetched
+                            if bal_fetched > 0 or w_req.lower() not in bot.wallet_usdt_map:
+                                bot.wallet_usdt_map[w_req.lower()] = bal_fetched
+                            elif bot.manual_test_balance > 0 and w_req.lower() not in bot.wallet_manual_balance:
+                                bot.wallet_usdt_map[w_req.lower()] = bot.manual_test_balance
                             bot.recalc_manual_balance(w_req)
                 expected_admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
                 is_admin_req = bool(expected_admin_key and str(msg.get("adminKey") or "") == expected_admin_key)
@@ -5979,9 +6051,12 @@ async def websocket_endpoint(websocket: WebSocket):
                                 break
                 elif action in ["MANUAL_BUY", "MANUAL_SELL", "CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER", "CANCEL_ORDER"]:
                     if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     msg["walletAddress"] = sock_w
-                    await bot.create_advanced_order(msg)
+                    err_msg = await bot.create_advanced_order(msg)
+                    if err_msg:
+                        await websocket.send_text(json.dumps({"tradeError": err_msg}))
                 elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
                     if not sock_w:
                         continue
@@ -6007,6 +6082,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     c_slots = min(10, max(1, int(msg.get("slotsAllowed", 1))))
                     avail_copy_bal = float(bot.wallet_manual_balance.get(w_low, bot.wallet_usdt_map.get(w_low, 0.0)))
                     if avail_copy_bal < c_amt or c_amt <= 0:
+                        await websocket.send_text(json.dumps({"tradeError": f"Insufficient USDT for Elite Copy Bot (Avail: ${avail_copy_bal:.2f}, Req: ${c_amt:.2f})."}))
                         continue
                     if not hasattr(bot, "copy_subscribers"):
                         bot.copy_subscribers = []
