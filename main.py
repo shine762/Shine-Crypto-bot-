@@ -442,6 +442,8 @@ class UltraQuantSpotBot:
                 in_dec = 18
             amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
             owner_fee_wei = int(float(owner_fee_human) * (10 ** in_dec)) if (is_buy and owner_fee_human > 0) else 0
+            if is_buy and owner_fee_wei > 0 and amount_in_wei > owner_fee_wei:
+                amount_in_wei = amount_in_wei - owner_fee_wei
             if amount_in_wei <= 0:
                 return {"status": "SKIPPED_ZERO", "txHash": ""}
             vault_bal_wei = int(in_contract.functions.balanceOf(vault_cs).call())
@@ -676,14 +678,22 @@ class UltraQuantSpotBot:
         min_ord = self.get_min_order_size(fund)
         if self.usdt_balance < min_ord:
             return
-        if fund >= 8.0 and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
+        if fund >= 8.0 and self.usdt_balance >= min_ord and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
             self.execute_buy(is_sub_trade=False)
-        if fund >= 24.0 and len(self.micro_positions) == 0:
+        if fund >= 24.0 and self.usdt_balance >= min_ord and len(self.micro_positions) == 0:
             self.execute_micro_buy()
-        if fund >= 48.0 and len(self.killer2_positions) == 0:
+        if fund >= 48.0 and self.usdt_balance >= min_ord and len(self.killer2_positions) == 0:
             self.execute_killer2_buy()
-        if fund >= 80.0 and len(self.killer3_positions) == 0:
+        if fund >= 80.0 and self.usdt_balance >= min_ord and len(self.killer3_positions) == 0:
             self.execute_killer3_buy()
+        if fund >= 120.0 and self.usdt_balance >= min_ord and len(self.hyper_positions) == 0:
+            self.execute_hyper_buy()
+        if fund >= 168.0 and self.usdt_balance >= min_ord and len(self.singularity_positions) == 0:
+            self.execute_singularity_buy()
+        for spec in self.bot_slot_specs[6:]:
+            k_id = spec["id"]
+            if fund >= spec["min_fund"] and self.usdt_balance >= min_ord and len(self.vip_bot_positions.get(k_id, [])) == 0:
+                self.execute_vip_bot_buy(k_id)
 
     def fetch_onchain_registered_members(self):
         cache = self.cached_onchain_members
@@ -2039,7 +2049,7 @@ class UltraQuantSpotBot:
             "hyperRealizedPnl": round(self.hyper_realized_pnl, 4),
             "hyperTotalTrades": self.hyper_total_trades,
             "hyperTradesHistory": getattr(self, "hyper_trades_history", []),
-            "hyperUserDailyPnl": round(self.hyper_realized_pnl, 4),
+            "hyperUserDailyPnl": round(self.hyper_realized_pnl / max(1, int(getattr(self, "hyper_pool_users", 1))), 4),
             "hyperTsHigh": h_ts_h,
             "hyperTsLow": h_ts_l,
             "hyperTrailingStage": h_stg,
@@ -2093,7 +2103,7 @@ class UltraQuantSpotBot:
             "singularityRealizedPnl": round(self.singularity_realized_pnl, 4),
             "singularityTotalTrades": self.singularity_total_trades,
             "singularityTradesHistory": getattr(self, "singularity_trades_history", []),
-            "singularityUserDailyPnl": round(self.singularity_realized_pnl, 4),
+            "singularityUserDailyPnl": round(self.singularity_realized_pnl / max(1, int(getattr(self, "singularity_users", 1))), 4),
             "singularityMacroSol": round(self.singularity_macro_sol, 4),
             "singularityMacroInvested": round(self.singularity_macro_invested, 2),
             "singularityTbLowest": round(self.singularity_tb_lowest, 2),
@@ -2280,7 +2290,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.spot_trades_history.insert(0, t_record)
         self.spot_trades_history = self.spot_trades_history[:200]
         self.home_last_ref_price = self.live_price
@@ -3274,7 +3284,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.spot_trades_history.insert(0, trade_record)
         self.spot_trades_history = self.spot_trades_history[:200]
         p_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
@@ -3362,7 +3372,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.hyper_trades_history.insert(0, t_record)
         self.hyper_trades_history = self.hyper_trades_history[:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -3422,7 +3432,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.hyper_trades_history.insert(0, trade_record)
         self.hyper_trades_history = self.hyper_trades_history[:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -3571,7 +3581,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.micro_trades_history.insert(0, t_record)
         self.micro_trades_history = self.micro_trades_history[:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -3630,7 +3640,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.micro_trades_history.insert(0, trade_record)
         self.micro_trades_history = self.micro_trades_history[:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -3780,7 +3790,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.killer2_trades_history.insert(0, t_record)
         self.killer2_trades_history = self.killer2_trades_history[:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -3839,7 +3849,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.killer2_trades_history.insert(0, trade_record)
         self.killer2_trades_history = self.killer2_trades_history[:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -3992,7 +4002,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.killer3_trades_history.insert(0, t_record)
         self.killer3_trades_history = self.killer3_trades_history[:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -4051,7 +4061,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.killer3_trades_history.insert(0, trade_record)
         self.killer3_trades_history = self.killer3_trades_history[:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -4207,7 +4217,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.singularity_trades_history.insert(0, t_record)
         self.singularity_trades_history = self.singularity_trades_history[:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -4269,7 +4279,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.singularity_trades_history.insert(0, trade_record)
         self.singularity_trades_history = self.singularity_trades_history[:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -4419,7 +4429,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.vip_bot_trades_history[k_id].insert(0, t_record)
         self.vip_bot_trades_history[k_id] = self.vip_bot_trades_history[k_id][:200]
         self.scalp_trades_history.insert(0, t_record)
@@ -4478,7 +4488,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
+        self.trades_history = self.trades_history[:2000]
         self.vip_bot_trades_history[k_id].insert(0, trade_record)
         self.vip_bot_trades_history[k_id] = self.vip_bot_trades_history[k_id][:200]
         self.scalp_trades_history.insert(0, trade_record)
@@ -4598,7 +4608,7 @@ class UltraQuantSpotBot:
                                 "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
+                            self.trades_history = self.trades_history[:2000]
                             asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
                             asyncio.create_task(self.db_save_global_div_state())
 
@@ -4636,7 +4646,7 @@ class UltraQuantSpotBot:
                                 "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
+                            self.trades_history = self.trades_history[:2000]
                             asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
                             asyncio.create_task(self.db_save_global_div_state())
 
@@ -4673,7 +4683,7 @@ class UltraQuantSpotBot:
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
                 self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:200]
+                self.trades_history = self.trades_history[:2000]
                 asyncio.create_task(self.db_save_buy(pos, t_rec))
                 asyncio.create_task(self.db_save_global_div_state())
             else:
@@ -4718,7 +4728,7 @@ class UltraQuantSpotBot:
                                 "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
+                            self.trades_history = self.trades_history[:2000]
                             asyncio.create_task(self.db_save_buy(pos, t_rec))
                             asyncio.create_task(self.db_save_global_div_state())
                 else:
@@ -4757,7 +4767,7 @@ class UltraQuantSpotBot:
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
                 self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:200]
+                self.trades_history = self.trades_history[:2000]
                 asyncio.create_task(self.db_save_buy(pos, t_rec))
                 asyncio.create_task(self.db_save_global_div_state())
             else:
@@ -4802,7 +4812,7 @@ class UltraQuantSpotBot:
                                 "timestamp": datetime.now(timezone.utc).isoformat()
                             }
                             self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
+                            self.trades_history = self.trades_history[:2000]
                             asyncio.create_task(self.db_save_buy(pos, t_rec))
                             asyncio.create_task(self.db_save_global_div_state())
                 else:
@@ -5874,6 +5884,21 @@ async def create_claim_voucher(request: Request):
                 continue
             ts_str = str(tr.get("timestamp") or "")[:19]
             if ts_str and ts_str < user_join_iso:
+                continue
+            lbl_s = str(tr.get("label") or "").upper()
+            req_cap = 8.0
+            if ord_id.startswith("K12_") or "OMEGA" in lbl_s: req_cap = 624.0
+            elif ord_id.startswith("K11_") or "VANGUARD" in lbl_s: req_cap = 528.0
+            elif ord_id.startswith("K10_") or "PHOENIX" in lbl_s: req_cap = 440.0
+            elif ord_id.startswith("K9_") or "IMPERIAL" in lbl_s: req_cap = 360.0
+            elif ord_id.startswith("K8_") or "OBSIDIAN" in lbl_s: req_cap = 288.0
+            elif ord_id.startswith("K7_") or "SOVEREIGN" in lbl_s: req_cap = 224.0
+            elif ord_id.startswith("SNG_") or "SINGULARITY" in e_str or "SINGULARITY" in lbl_s: req_cap = 168.0
+            elif ord_id.startswith("HYPER_") or "HYPER" in e_str or "HYPER" in lbl_s: req_cap = 120.0
+            elif ord_id.startswith("K3_") or "KILLER3" in e_str or "KILLER_3" in e_str or "ABYSS" in e_str: req_cap = 80.0
+            elif ord_id.startswith("K2_") or "KILLER2" in e_str or "KILLER_2" in e_str or "QUANTUM" in e_str: req_cap = 48.0
+            elif ord_id.startswith("M_") or "MICRO" in e_str or "APEX" in e_str: req_cap = 24.0
+            if user_cap < req_cap:
                 continue
             user_post_join_pnl += float(tr.get("profit") or 0.0)
 
