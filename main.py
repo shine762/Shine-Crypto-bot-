@@ -381,6 +381,15 @@ class UltraQuantSpotBot:
             self.http_session = aiohttp.ClientSession(headers=SUPABASE_HEADERS, connector=connector, timeout=timeout)
         return self.http_session
 
+    def credit_owner_fee(self, fee_usdt, profit_share_usdt=0.0):
+        add_amt = max(0.0, float(fee_usdt or 0.0)) + max(0.0, float(profit_share_usdt or 0.0))
+        if add_amt > 0.0:
+            self.owner_fee_pool = round(self.owner_fee_pool + add_amt, 6)
+            try:
+                asyncio.create_task(self.db_save_global_div_state())
+            except RuntimeError:
+                pass
+
     def recalc_bot_usdt_balance(self):
         vip_active_cost = sum(float(p.get("invested", 0.0)) for k in self.vip_bot_positions for p in self.vip_bot_positions[k])
         scalp_active_cost = (
@@ -2308,6 +2317,7 @@ class UltraQuantSpotBot:
         if amount_usdt <= 0:
             return "Insufficient USDT balance on backend for this wallet." 
         fee = amount_usdt * self.taker_fee_pct
+        self.credit_owner_fee(fee)
         net_invest = amount_usdt - fee
         sol_bought = net_invest / target_price
         pos_id = "MAN_" + str(uuid.uuid4())[:6]
@@ -2360,6 +2370,7 @@ class UltraQuantSpotBot:
                 max_slots = int(sub.get("slotsAllowed", 10))
                 if slot_size >= 10.0 and reserve >= slot_size and len(positions) < max_slots:
                     fee = slot_size * self.taker_fee_pct
+                    self.credit_owner_fee(fee)
                     sol_qty = (slot_size - fee) / buy_price
                     pos_id = "CPOS_" + str(uuid.uuid4())[:6]
                     sub_w = str(sub.get("wallet") or "").lower()
@@ -2420,7 +2431,10 @@ class UltraQuantSpotBot:
                 gross = sol_amt * exit_price
                 fee = gross * self.taker_fee_pct
                 net_ret = gross - fee
-                profit = round(net_ret - invested, 4)
+                raw_profit = net_ret - invested
+                owner_profit_cut = round(raw_profit * 0.10, 4) if raw_profit > 0 else 0.0
+                profit = round(raw_profit - owner_profit_cut, 4)
+                self.credit_owner_fee(fee, owner_profit_cut)
                 sub_w = str(sub.get("wallet") or "").lower()
                 sub["availableReserve"] = round(float(sub.get("availableReserve", 0.0)) + invested, 2)
                 sub["realizedPnl"] = round(float(sub.get("realizedPnl", 0.0)) + profit, 4)
@@ -2493,6 +2507,7 @@ class UltraQuantSpotBot:
 
         gross_value = sold_sol * self.live_price
         fee = gross_value * self.taker_fee_pct
+        self.credit_owner_fee(fee)
         net_value = gross_value - fee
         user_net_profit = round(net_value - cost_basis, 4)
 
@@ -2684,6 +2699,7 @@ class UltraQuantSpotBot:
                         if sold_sol > 0:
                             gross = sold_sol * self.live_price
                             fee = gross * self.taker_fee_pct
+                            self.credit_owner_fee(fee)
                             net_ret = gross - fee
                             pnl = round(net_ret - inv_amt, 4)
                             self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + pnl, 4)
@@ -2999,6 +3015,7 @@ class UltraQuantSpotBot:
                 else:
                     gross = sold_sol * self.live_price
                     fee = gross * self.taker_fee_pct
+                    self.credit_owner_fee(fee)
                     net_ret = gross - fee
                     pnl = round(net_ret - inv_amt, 4)
                     self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + pnl, 4)
@@ -3045,6 +3062,7 @@ class UltraQuantSpotBot:
                 if self.live_price >= cb_target:
                     invest_amt = float(ord["usdtAmount"])
                     fee = invest_amt * self.taker_fee_pct
+                    self.credit_owner_fee(fee)
                     sol_qty = (invest_amt - fee) / self.live_price
                     ord["solBought"] = sol_qty
                     ord["buyExecutedPrice"] = self.live_price
@@ -3114,6 +3132,7 @@ class UltraQuantSpotBot:
                         continue
                     gross = sold_sol * self.live_price
                     fee = gross * self.taker_fee_pct
+                    self.credit_owner_fee(fee)
                     net_ret = gross - fee
                     profit = round(net_ret - ord["usdtAmount"], 4)
                     if w_low:
@@ -4940,6 +4959,7 @@ class UltraQuantSpotBot:
                         self.wallet_open_orders.remove(ord)
                     exact_invest = round(float(ord.get("invested", amt)), 2)
                     fee = round(exact_invest * self.taker_fee_pct, 4)
+                    self.credit_owner_fee(fee)
                     net_invest = exact_invest - fee
                     sol_bought = round(net_invest / lim_p, 4)
                     pos_id = "MAN_" + str(uuid.uuid4())[:6]
@@ -4990,6 +5010,7 @@ class UltraQuantSpotBot:
                     cost_basis = round(float(ord.get("invested", 0.0)), 2)
                     gross_val = round(sold_sol * lim_p, 2)
                     fee = round(gross_val * self.taker_fee_pct, 4)
+                    self.credit_owner_fee(fee)
                     net_val = round(gross_val - fee, 2)
                     net_profit = round(net_val - cost_basis, 4)
                     if w_low:
@@ -5036,6 +5057,7 @@ class UltraQuantSpotBot:
                             cost_basis = round(float(ord.get("invested", 0.0)), 2)
                             gross_val = round(sold_sol * cur_p, 2)
                             fee = round(gross_val * self.taker_fee_pct, 4)
+                            self.credit_owner_fee(fee)
                             net_val = round(gross_val - fee, 2)
                             net_profit = round(net_val - cost_basis, 4)
                             if w_low:
@@ -5079,6 +5101,7 @@ class UltraQuantSpotBot:
                                 self.wallet_open_orders.remove(ord)
                             exact_invest = round(float(ord.get("invested", amt)), 2)
                             fee = round(exact_invest * self.taker_fee_pct, 4)
+                            self.credit_owner_fee(fee)
                             net_invest = exact_invest - fee
                             sol_bought = round(net_invest / cur_p, 4)
                             pos_id = "MAN_" + str(uuid.uuid4())[:6]
@@ -5150,6 +5173,7 @@ class UltraQuantSpotBot:
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * exec_fill_p, 2)
                         fee = round(gross_val * self.taker_fee_pct, 4)
+                        self.credit_owner_fee(fee)
                         net_val = round(gross_val - fee, 2)
                         net_profit = round(net_val - cost_basis, 4)
                         if w_low:
@@ -5177,6 +5201,7 @@ class UltraQuantSpotBot:
                     else:
                         exact_invest = round(float(ord.get("invested", amt)), 2)
                         fee = round(exact_invest * self.taker_fee_pct, 4)
+                        self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
                         sol_bought = round(net_invest / exec_fill_p, 4)
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
@@ -5248,6 +5273,7 @@ class UltraQuantSpotBot:
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * cur_p, 2)
                         fee = round(gross_val * self.taker_fee_pct, 4)
+                        self.credit_owner_fee(fee)
                         net_val = round(gross_val - fee, 2)
                         net_profit = round(net_val - cost_basis, 4)
                         if w_low:
@@ -5292,6 +5318,7 @@ class UltraQuantSpotBot:
                             self.wallet_open_orders.remove(ord)
                         exact_invest = round(float(ord.get("invested", amt)), 2)
                         fee = round(exact_invest * self.taker_fee_pct, 4)
+                        self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
                         sol_bought = round(net_invest / fill_target_p, 4)
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
@@ -6199,7 +6226,10 @@ async def websocket_endpoint(websocket: WebSocket):
                                 gross_sold = active_sol * bot.live_price
                                 fee = gross_sold * bot.taker_fee_pct
                                 net_sold = gross_sold - fee
-                                pos_pnl = net_sold - active_invested if active_sol > 0 else 0.0
+                                raw_pos_pnl = net_sold - active_invested if active_sol > 0 else 0.0
+                                owner_cut = round(raw_pos_pnl * 0.10, 4) if raw_pos_pnl > 0 else 0.0
+                                pos_pnl = round(raw_pos_pnl - owner_cut, 4)
+                                bot.credit_owner_fee(fee, owner_cut)
                                 bot.wallet_manual_pnl[w_low] = round(bot.wallet_manual_pnl.get(w_low, 0.0) + pos_pnl, 4)
                                 bot.copy_subscribers.remove(sub)
                                 bot.recalc_manual_balance(w_low)
