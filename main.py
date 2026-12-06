@@ -787,9 +787,7 @@ class UltraQuantSpotBot:
                             self.realized_pnl = float(row.get("realized_pnl", 0.0))
                             if "spot_realized_pnl" in row and row.get("spot_realized_pnl") is not None:
                                 self.spot_realized_pnl = float(row.get("spot_realized_pnl"))
-                            owner_wallet_usdt = await asyncio.to_thread(self.fetch_wallet_usdt_balance_exact, self.root_owner_address)
-                            if owner_wallet_usdt is not None:
-                                self.owner_real_capital = max(0.0, round(owner_wallet_usdt, 2))
+                            self.owner_real_capital = 0.0
                             saved_cap = float(row.get("total_user_capital") or 0.0) if "total_user_capital" in row and row.get("total_user_capital") is not None else 0.0
                             if real_slots_cap is not None:
                                 self.total_user_capital = round(real_slots_cap + self.owner_real_capital, 2)
@@ -6331,16 +6329,7 @@ async def self_keep_alive_ping():
                         bot.wallet_onchain_usdt = bal_now
                         bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
                         bot.recalc_manual_balance()
-                    owner_wallet_usdt = await asyncio.to_thread(bot.fetch_wallet_usdt_balance_exact, bot.root_owner_address)
-                    if owner_wallet_usdt is not None:
-                        exact_owner = max(0.0, round(owner_wallet_usdt, 2))
-                        if abs(exact_owner - bot.owner_real_capital) >= 0.01:
-                            users_base = max(0.0, bot.total_user_capital - bot.owner_real_capital)
-                            bot.owner_real_capital = exact_owner
-                            bot.total_user_capital = round(users_base + exact_owner, 2)
-                            bot.recalc_bot_usdt_balance()
-                            await bot.db_sync_state()
-                            bot.check_and_trigger_fund_tiers()
+                    bot.owner_real_capital = 0.0
             except Exception:
                 pass
             if getattr(bot, "db_loaded", False):
