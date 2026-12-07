@@ -2,6 +2,7 @@ import asyncio
 import json
 import uuid
 import os
+import hmac
 import random
 import time
 from datetime import datetime, timezone, timedelta
@@ -39,16 +40,18 @@ except Exception:
 
 app = FastAPI()
 
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "*").split(",") if o.strip()] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=("*" not in ALLOWED_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-SUPABASE_URL = "https://awlaziaxapoixbhiqcpq.supabase.co"
-SUPABASE_KEY = "sb_publishable_PgY6nJ0OeM4OIoJS3GVG8A_MZb--nVp"
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://awlaziaxapoixbhiqcpq.supabase.co")
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY") or "sb_publishable_PgY6nJ0OeM4OIoJS3GVG8A_MZb--nVp"
 SUPABASE_HEADERS = {
     "apikey": SUPABASE_KEY,
     "Authorization": f"Bearer {SUPABASE_KEY}",
@@ -1183,8 +1186,8 @@ class UltraQuantSpotBot:
                                     stg = lbl_parts[4] if len(lbl_parts) > 4 else ("WAITING_SELL_TRIGGER" if float(p.get("sol_amount", 0.0)) > 0 else "WAITING_BUY_TRIGGER")
                                     b_trig = float(lbl_parts[5]) if len(lbl_parts) > 5 else float(p.get("entry_price", 0.0))
                                     s_trig = float(p.get("target_price", 0.0))
-                                    cur_peak = float(lbl_parts[6]) if len(lbl_parts) > 6 else s_trig
-                                    cur_low = float(lbl_parts[7]) if len(lbl_parts) > 7 else 0.0
+                                    cur_peak = float(lbl_parts[7]) if len(lbl_parts) > 7 and float(lbl_parts[7]) > 0 else s_trig
+                                    cur_low = 0.0
                                     w_owner = lbl_parts[8].lower() if len(lbl_parts) > 8 and lbl_parts[8].lower().startswith("0x") else ""
                                     sol_qty = float(p.get("sol_amount", 0.0))
                                     inv_amt = float(p.get("invested", 10.0))
@@ -5697,6 +5700,15 @@ async def credit_owner_shine_fee(fee_amt):
     await persist_airdrop_user(bot.root_owner_address, owner_obj)
     asyncio.create_task(bot.db_save_global_div_state())
 
+airdrop_wallet_locks = {}
+
+def get_airdrop_lock(w_lower):
+    lk = airdrop_wallet_locks.get(w_lower)
+    if lk is None:
+        lk = asyncio.Lock()
+        airdrop_wallet_locks[w_lower] = lk
+    return lk
+
 @app.post("/api/airdrop/buy")
 async def airdrop_buy_product(request: Request):
     try:
@@ -5706,6 +5718,13 @@ async def airdrop_buy_product(request: Request):
         qty = min(1000, max(1, int(body.get("qty") or 1)))
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        async with get_airdrop_lock(wallet):
+            return await _airdrop_buy_locked(wallet, prod_id, qty)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+async def _airdrop_buy_locked(wallet, prod_id, qty):
+    try:
         prod = next((p for p in bot.commodity_products if p["id"] == prod_id), None)
         if not prod:
             return {"success": False, "error": "Product not found"}
@@ -5769,7 +5788,13 @@ async def airdrop_sell_product(request: Request):
         hold_id = str(body.get("holdId") or "").strip()
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        async with get_airdrop_lock(wallet):
+            return await _airdrop_sell_locked(wallet, idx, hold_id)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
+async def _airdrop_sell_locked(wallet, idx, hold_id):
+    try:
         user_data = await get_airdrop_data(wallet)
         holdings = list(user_data.get("holdings", []))
         item = None
@@ -5846,7 +5871,13 @@ async def airdrop_physical_claim(request: Request):
         ship_addr = str(body.get("address") or "").strip()
         if not wallet or not Web3.is_address(wallet) or not full_name or not phone or not ship_addr:
             return {"success": False, "error": "Valid wallet, name, phone and shipping address are required"}
+        async with get_airdrop_lock(wallet):
+            return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
+async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr):
+    try:
         user_data = await get_airdrop_data(wallet)
         holdings = list(user_data.get("holdings", []))
         item = None
@@ -6064,11 +6095,10 @@ async def websocket_endpoint(websocket: WebSocket):
                             bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
                             if bal_fetched > 0 or w_req.lower() not in bot.wallet_usdt_map:
                                 bot.wallet_usdt_map[w_req.lower()] = bal_fetched
-                            elif bot.manual_test_balance > 0 and w_req.lower() not in bot.wallet_manual_balance:
-                                bot.wallet_usdt_map[w_req.lower()] = bot.manual_test_balance
                             bot.recalc_manual_balance(w_req)
                 expected_admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-                is_admin_req = bool(expected_admin_key and str(msg.get("adminKey") or "") == expected_admin_key)
+                provided_admin_key = str(msg.get("adminKey") or "")
+                is_admin_req = bool(expected_admin_key and provided_admin_key and hmac.compare_digest(provided_admin_key, expected_admin_key))
                 if action == "PAUSE":
                     if is_admin_req:
                         bot.is_paused = True
@@ -6541,9 +6571,10 @@ async def self_keep_alive_ping():
         await asyncio.sleep(60)
 
 @app.get("/api/admin/reset-fresh-contract")
-async def reset_fresh_contract_state(key: str = ""):
+async def reset_fresh_contract_state(request: Request, key: str = ""):
     admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-    if not admin_key or key != admin_key:
+    provided = request.headers.get("x-admin-key") or key or ""
+    if not admin_key or not provided or not hmac.compare_digest(str(provided), str(admin_key)):
         return {"status": "ERROR", "message": "Invalid admin key"}
     bot.active_positions = []
     bot.micro_positions = []
@@ -6620,7 +6651,11 @@ async def reset_fresh_contract_state(key: str = ""):
     return {"status": "SUCCESS", "totalUserCapital": bot.total_user_capital, "activeUsers": bot.home_pool_users}
 
 @app.get("/api/owner/sync-capital")
-async def sync_owner_capital_now():
+async def sync_owner_capital_now(request: Request, key: str = ""):
+    admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
+    provided = request.headers.get("x-admin-key") or key or ""
+    if not admin_key or not provided or not hmac.compare_digest(str(provided), str(admin_key)):
+        return {"status": "ERROR", "message": "Unauthorized"}
     raw_bal = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
     capped = bot.compute_capped_owner_capital(raw_bal)
     if capped > 0.0 or bot.owner_real_capital <= 0.0:
@@ -6662,7 +6697,7 @@ async def startup_event():
             bot.owner_real_capital = bot.compute_capped_owner_capital(owner_boot_bal)
         if bot.owner_real_capital > 0.0:
             if bot.total_user_capital < bot.owner_real_capital:
-                bot.total_user_capital = round(bot.total_user_capital + bot.owner_real_capital, 2)
+                bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
             bot.recalc_bot_usdt_balance()
             bot.check_and_trigger_fund_tiers()
     except Exception:
@@ -6689,9 +6724,10 @@ def send_signed_tx(tx_dict, priv_key):
     return tx_hash.hex(), receipt
 
 @app.get("/deploy-all-contracts")
-async def deploy_all_system(admin_key: str = ""):
+async def deploy_all_system(request: Request, admin_key: str = ""):
     expected_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-    if not expected_key or admin_key != expected_key or not MNEMONIC_PHRASE:
+    provided = request.headers.get("x-admin-key") or admin_key or ""
+    if not expected_key or not provided or not hmac.compare_digest(str(provided), str(expected_key)) or not MNEMONIC_PHRASE:
         return {"status": "ERROR", "message": "Unauthorized or MNEMONIC_PHRASE env missing"}
     if "solcx" not in globals() or not w3_deploy:
         return {"status": "ERROR", "message": "solcx or Web3 RPC not available"}
