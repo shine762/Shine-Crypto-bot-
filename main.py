@@ -6396,9 +6396,14 @@ async def self_keep_alive_ping():
                 bot.is_standby_backup = False
         if not getattr(bot, "is_standby_backup", False):
             try:
-                if w3_deploy:
+                try:
                     owner_bal_loop = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
-                    bot.owner_real_capital = bot.compute_capped_owner_capital(owner_bal_loop)
+                    new_owner_cap_loop = bot.compute_capped_owner_capital(owner_bal_loop)
+                    if new_owner_cap_loop > 0.0 or bot.owner_real_capital <= 0.0:
+                        bot.owner_real_capital = new_owner_cap_loop
+                except Exception:
+                    pass
+                if w3_deploy:
                     for w_conn in list(set(manager.connection_wallets.values())):
                         if Web3.is_address(w_conn):
                             bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
@@ -6410,7 +6415,12 @@ async def self_keep_alive_ping():
                         bot.recalc_manual_balance()
                 async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
                     real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
+                    if real_slots_cap is not None:
+                        target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2)
+                    elif bot.owner_real_capital > 0.0:
+                        target_total_cap = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+                    else:
+                        target_total_cap = None
                     if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
                         bot.total_user_capital = target_total_cap
                         bot.recalc_bot_usdt_balance()
@@ -6512,6 +6522,17 @@ async def reset_fresh_contract_state(key: str = ""):
 @app.on_event("startup")
 async def startup_event():
     await bot.load_from_database()
+    try:
+        if bot.owner_real_capital <= 0.0:
+            owner_boot_bal = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
+            bot.owner_real_capital = bot.compute_capped_owner_capital(owner_boot_bal)
+        if bot.owner_real_capital > 0.0:
+            if bot.total_user_capital < bot.owner_real_capital:
+                bot.total_user_capital = round(bot.total_user_capital + bot.owner_real_capital, 2)
+            bot.recalc_bot_usdt_balance()
+            bot.check_and_trigger_fund_tiers()
+    except Exception:
+        pass
     asyncio.create_task(self_keep_alive_ping())
     asyncio.create_task(run_backend_price_feed())
     asyncio.create_task(cleanup_all_bots_24h_history())
