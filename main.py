@@ -280,7 +280,16 @@ class UltraQuantSpotBot:
         self.singularity_tb_lowest = 0.0
         self.singularity_last_ref_price = 0.0
         self.owner_real_capital = 0.0
-        
+        self.owner_bot_max_capital = 100000.0
+
+    def compute_capped_owner_capital(self, raw_usdt):
+        try:
+            val = float(raw_usdt or 0.0)
+        except Exception:
+            val = 0.0
+        if val <= 0.0:
+            return 0.0
+        return round(min(float(getattr(self, 'owner_bot_max_capital', 100000.0)), val), 2)
 
     def verify_user_slot_onchain(self, wallet_addr, prog_code="V1", level_num=1):
         if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
@@ -806,7 +815,11 @@ class UltraQuantSpotBot:
                             self.realized_pnl = float(row.get("realized_pnl", 0.0))
                             if "spot_realized_pnl" in row and row.get("spot_realized_pnl") is not None:
                                 self.spot_realized_pnl = float(row.get("spot_realized_pnl"))
-                            self.owner_real_capital = 0.0
+                            try:
+                                owner_raw_usdt = await asyncio.to_thread(self.fetch_wallet_usdt_balance, self.root_owner_address)
+                                self.owner_real_capital = self.compute_capped_owner_capital(owner_raw_usdt)
+                            except Exception:
+                                self.owner_real_capital = 0.0
                             saved_cap = float(row.get("total_user_capital") or 0.0) if "total_user_capital" in row and row.get("total_user_capital") is not None else 0.0
                             if real_slots_cap is not None:
                                 self.total_user_capital = round(real_slots_cap + self.owner_real_capital, 2)
@@ -2030,6 +2043,7 @@ class UltraQuantSpotBot:
             "latestSignal": self.latest_signal,
            "botThought": ai_thoughts,
             "ownerRealCapital": round(self.owner_real_capital, 2),
+            "ownerBotMaxCap": round(float(getattr(self, "owner_bot_max_capital", 100000.0)), 2),
             "activeUsersCount": max(1, int(getattr(self, "home_pool_users", 1))),
             "hyperPoolActive": self.total_user_capital >= 120.0,
             "ownerFeePool": round(self.owner_fee_pool, 6),
@@ -5983,6 +5997,22 @@ async def websocket_endpoint(websocket: WebSocket):
                             bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
                             bot.wallet_usdt_map[w_req.lower()] = bal_fetched
                             bot.recalc_manual_balance(w_req)
+                            if w_req.lower() == bot.root_owner_address:
+                                new_owner_cap = bot.compute_capped_owner_capital(bal_fetched)
+                                if abs(new_owner_cap - bot.owner_real_capital) >= 0.01:
+                                    bot.owner_real_capital = new_owner_cap
+                                    try:
+                                        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as s_cap:
+                                            slots_now = await bot.fetch_real_vault_capital_from_slots(s_cap)
+                                        if slots_now is not None:
+                                            bot.total_user_capital = round(slots_now + bot.owner_real_capital, 2)
+                                        else:
+                                            bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+                                    except Exception:
+                                        bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+                                    bot.recalc_bot_usdt_balance()
+                                    asyncio.create_task(bot.db_sync_state(force=True))
+                                    bot.check_and_trigger_fund_tiers()
                         await websocket.send_text(json.dumps(bot.get_state(w_req)))
                 elif action == "DISCONNECT_WALLET":
                     manager.set_wallet(websocket, "")
@@ -6366,15 +6396,9 @@ async def self_keep_alive_ping():
                 bot.is_standby_backup = False
         if not getattr(bot, "is_standby_backup", False):
             try:
-                async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
-                    real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
-                    if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
-                        bot.total_user_capital = target_total_cap
-                        bot.recalc_bot_usdt_balance()
-                        await bot.db_sync_state()
-                        bot.check_and_trigger_fund_tiers()
                 if w3_deploy:
+                    owner_bal_loop = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
+                    bot.owner_real_capital = bot.compute_capped_owner_capital(owner_bal_loop)
                     for w_conn in list(set(manager.connection_wallets.values())):
                         if Web3.is_address(w_conn):
                             bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
@@ -6384,7 +6408,14 @@ async def self_keep_alive_ping():
                         bot.wallet_onchain_usdt = bal_now
                         bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
                         bot.recalc_manual_balance()
-                    bot.owner_real_capital = 0.0
+                async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
+                    real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
+                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
+                    if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
+                        bot.total_user_capital = target_total_cap
+                        bot.recalc_bot_usdt_balance()
+                        await bot.db_sync_state()
+                        bot.check_and_trigger_fund_tiers()
             except Exception:
                 pass
             if getattr(bot, "db_loaded", False):
