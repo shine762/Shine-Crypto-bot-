@@ -3,6 +3,7 @@ import json
 import uuid
 import os
 import hmac
+import hashlib
 import random
 import time
 from datetime import datetime, timezone, timedelta
@@ -18,6 +19,7 @@ MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 DEFAULT_RPC_URL = "https://bsc-dataseed.binance.org/" if IS_MAINNET else "https://bsc-testnet-rpc.publicnode.com"
 DEFAULT_USDT_ADDR = "0x55d398326f99059fF775485246999027B3197955" if IS_MAINNET else "0xA4022172e561028ee946837B05CdAE7f0b065e31"
 DEFAULT_ROUTER_ADDR = "0x1b81D678ffb9C0263b24A97847620C99d213eB14"
+DEFAULT_ROUTER_V2_ADDR = "0x10ED43C718714eb63d5aA57B78B54704E256024E" if IS_MAINNET else "0xD99D1c33F9fC3444f8101754aBC46c52416550D1"
 DEFAULT_QUOTER_V2_ADDR = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 DEFAULT_WBNB_ADDR = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" if IS_MAINNET else "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd"
 DEFAULT_TARGET_TOKEN = "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF" if IS_MAINNET else DEFAULT_WBNB_ADDR
@@ -39,6 +41,46 @@ except Exception:
     w3_deploy = None
 
 app = FastAPI()
+
+REQUIRE_WALLET_AUTH = os.environ.get("REQUIRE_WALLET_AUTH", "true").lower().strip() not in ("0", "false", "no")
+_raw_session_secret = os.environ.get("SESSION_SECRET", "").strip()
+if _raw_session_secret:
+    SESSION_SECRET_KEY = _raw_session_secret.encode("utf-8")
+elif os.environ.get("BOT_EXECUTOR_KEY", "").strip():
+    SESSION_SECRET_KEY = hmac.new(b"shine_session_derivation", os.environ.get("BOT_EXECUTOR_KEY", "").strip().encode("utf-8"), hashlib.sha256).digest()
+else:
+    SESSION_SECRET_KEY = os.urandom(32)
+auth_nonces = {}
+
+def create_wallet_session_token(wallet_lower: str, ttl_seconds: int = 86400):
+    exp_ts = int(time.time()) + ttl_seconds
+    payload = f"{wallet_lower}.{exp_ts}"
+    sig = hmac.new(SESSION_SECRET_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}", exp_ts
+
+def verify_wallet_session_token(token: str, expected_wallet: str = "") -> bool:
+    try:
+        parts = str(token or "").strip().split(".")
+        if len(parts) != 3:
+            return False
+        w_tok, exp_str, sig_hex = parts
+        if expected_wallet and w_tok.lower() != expected_wallet.lower():
+            return False
+        if int(exp_str) < int(time.time()):
+            return False
+        expected_sig = hmac.new(SESSION_SECRET_KEY, f"{w_tok}.{exp_str}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig_hex, expected_sig)
+    except Exception:
+        return False
+
+def extract_session_token(request: Request) -> str:
+    hdr = request.headers.get("x-shine-session") or ""
+    if hdr:
+        return hdr.strip()
+    auth_h = request.headers.get("authorization") or ""
+    if auth_h.lower().startswith("bearer "):
+        return auth_h[7:].strip()
+    return ""
 
 ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "*").split(",") if o.strip()] or ["*"]
 
@@ -151,10 +193,12 @@ class UltraQuantSpotBot:
         self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x080205bE391Ad86a31F7cc1A947c3c438188ae71")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
+        self.bsc_pancake_v2_router = os.environ.get("BSC_PANCAKE_V2_ROUTER", DEFAULT_ROUTER_V2_ADDR)
         self.bsc_pancake_quoter = os.environ.get("BSC_PANCAKE_QUOTER", DEFAULT_QUOTER_V2_ADDR)
         self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
+        self.pending_dex_prompts = []
         self.is_render_primary = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
         self.is_standby_backup = (not self.is_render_primary)
         self.render_miss_count = 0
@@ -549,7 +593,10 @@ class UltraQuantSpotBot:
                         except Exception:
                             pass
             if best_out <= 0 or not best_mode:
-                self.last_dex_error = "No V3 liquidity quote"
+                v2_res = self._try_vault_swap_v2_fallback(acct, vault_cs, token_in, token_out, wbnb_cs, out_dec, amount_in_wei, owner_fee_wei, is_buy, owner_fee_human)
+                if v2_res is not None:
+                    return v2_res
+                self.last_dex_error = "No V3 liquidity quote (and V2 Vault swap not active)"
                 return {"status": "NO_V3_QUOTE", "txHash": ""}
             if (not is_buy) and owner_fee_human > 0:
                 quote_usdt = float(best_out) / (10 ** out_dec)
@@ -594,6 +641,122 @@ class UltraQuantSpotBot:
         except Exception as exc:
             self.last_dex_error = str(exc)[:180]
             return {"status": "ERROR", "error": self.last_dex_error}
+
+    def _try_vault_swap_v2_fallback(self, acct, vault_cs, token_in, token_out, wbnb_cs, out_dec, amount_in_wei, owner_fee_wei, is_buy, owner_fee_human):
+        try:
+            v2_router_cs = Web3.to_checksum_address(self.bsc_pancake_v2_router)
+            v2_router_abi = [
+                {"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}
+            ]
+            v2_c = w3_deploy.eth.contract(address=v2_router_cs, abi=v2_router_abi)
+            paths = [[token_in, token_out]]
+            if token_in.lower() != wbnb_cs.lower() and token_out.lower() != wbnb_cs.lower():
+                paths.append([token_in, wbnb_cs, token_out])
+            best_v2_out = 0
+            best_v2_path = None
+            for p in paths:
+                try:
+                    amts = v2_c.functions.getAmountsOut(amount_in_wei, p).call()
+                    q_out = int(amts[-1])
+                    if q_out > best_v2_out:
+                        best_v2_out = q_out
+                        best_v2_path = p
+                except Exception:
+                    pass
+            if best_v2_out <= 0 or not best_v2_path:
+                return None
+            vault_v2_abi = [
+                {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "approvedRouters", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "address[]", "name": "_path", "type": "address[]"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwapV2", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
+            ]
+            vault_v2_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_v2_abi)
+            is_approved = False
+            try:
+                is_approved = bool(vault_v2_c.functions.approvedRouters(v2_router_cs).call())
+            except Exception:
+                is_approved = False
+            if not is_approved:
+                return None
+            if (not is_buy) and owner_fee_human > 0:
+                quote_usdt = float(best_v2_out) / (10 ** out_dec)
+                if quote_usdt > 0.01:
+                    calc_fee_wei = int(amount_in_wei * min(0.04, float(owner_fee_human) / quote_usdt))
+                    if calc_fee_wei > 0 and calc_fee_wei < amount_in_wei:
+                        owner_fee_wei = min(calc_fee_wei, (amount_in_wei * 4) // 100)
+                        swap_in_wei = amount_in_wei - owner_fee_wei
+                        best_v2_out = max(1, (best_v2_out * swap_in_wei) // amount_in_wei)
+                        amount_in_wei = swap_in_wei
+            min_out_wei = max(1, int(best_v2_out * (10000 - self.dex_slippage_bps) // 10000))
+            deadline = int(time.time()) + 180
+            min_gwei = "0.1" if IS_MAINNET else "1"
+            with tx_nonce_lock:
+                nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
+                tx = vault_v2_c.functions.executeVaultSwapV2(
+                    v2_router_cs, token_in, token_out, best_v2_path, amount_in_wei, min_out_wei, owner_fee_wei, deadline
+                ).build_transaction({
+                    "from": acct.address,
+                    "nonce": nonce,
+                    "gas": 420000,
+                    "gasPrice": gas_price,
+                    "chainId": w3_deploy.eth.chain_id
+                })
+                tx_hash, receipt = send_signed_tx(tx, BOT_EXECUTOR_KEY)
+            if int(getattr(receipt, "status", 0)) == 1:
+                self.last_dex_tx_hash = tx_hash
+                self.last_dex_error = ""
+                return {"status": "CONFIRMED", "txHash": tx_hash}
+            self.last_dex_error = f"V2 Reverted: {tx_hash}"
+            return {"status": "REVERTED", "txHash": tx_hash}
+        except Exception as exc:
+            self.last_dex_error = f"V2 error: {str(exc)[:140]}"
+            return None
+
+    def verify_manual_dex_tx(self, tx_hash: str, wallet_addr: str):
+        txh = str(tx_hash or "").strip()
+        if not txh.startswith("0x") or len(txh) != 66:
+            return {"verified": False, "error": "Invalid transaction hash format"}
+        if not w3_deploy:
+            return {"verified": False, "error": "BSC RPC client unavailable"}
+        try:
+            receipt = w3_deploy.eth.get_transaction_receipt(txh)
+            st_val = receipt.get("status", 0) if isinstance(receipt, dict) else getattr(receipt, "status", 0)
+            if not receipt or int(st_val or 0) != 1:
+                return {"verified": False, "error": "PancakeSwap transaction reverted or not confirmed"}
+            tx_obj = w3_deploy.eth.get_transaction(txh)
+            tx_from = str(tx_obj.get("from", "")).lower().strip()
+            if wallet_addr and tx_from != wallet_addr.lower().strip():
+                return {"verified": False, "error": "Transaction sender does not match connected wallet"}
+            tx_to = str(tx_obj.get("to", "")).lower().strip()
+            allowed_routers = {
+                str(self.bsc_pancake_v2_router).lower(),
+                str(self.bsc_pancake_router).lower(),
+                "0x10ed43c718714eb63d5aa57b78b54704e256024e",
+                "0xd99d1c33f9fc3444f8101754abc46c52416550d1",
+                "0x1b81d678ffb9c0263b24a97847620c99d213eb14"
+            }
+            if tx_to not in allowed_routers:
+                return {"verified": False, "error": "Transaction target is not an authorized PancakeSwap router"}
+            return {"verified": True, "txHash": txh, "blockNumber": int(receipt.get("blockNumber", 0))}
+        except Exception as exc:
+            return {"verified": False, "error": f"On-chain verification failed: {str(exc)[:140]}"}
+
+    def queue_manual_dex_prompt(self, wallet_addr: str, side: str, amount_usdt: float, sol_amount: float, trigger_price: float, order_type: str, record_id: str):
+        w_low = str(wallet_addr or "").lower().strip()
+        if not w_low:
+            return
+        self.pending_dex_prompts.insert(0, {
+            "promptId": "DEX_" + str(uuid.uuid4())[:6],
+            "recordId": str(record_id or ""),
+            "wallet": w_low,
+            "side": str(side or "BUY").upper(),
+            "amountUsdt": round(float(amount_usdt or 0.0), 4),
+            "solAmount": round(float(sol_amount or 0.0), 6),
+            "triggerPrice": round(float(trigger_price or 0.0), 4),
+            "orderType": str(order_type or "LIMIT"),
+            "createdAt": datetime.now(timezone.utc).isoformat()
+        })
+        self.pending_dex_prompts = self.pending_dex_prompts[:50]
 
     async def dispatch_dex_swap(self, is_buy, amount_in_human, owner_fee_human=0.0):
         return await asyncio.to_thread(self._execute_vault_swap_sync, is_buy, amount_in_human, owner_fee_human)
@@ -1941,6 +2104,8 @@ class UltraQuantSpotBot:
                 "invested": round(p_inv, 2),
                 "orderType": p.get("orderType", "MARKET"),
                 "isManualWallet": True,
+                "txHash": p.get("txHash", ""),
+                "onChainVerified": bool(p.get("onChainVerified", False)),
                 "status": "HOLDING",
                 "timestamp": p.get("timestamp", datetime.now(timezone.utc).isoformat())
             })
@@ -2106,6 +2271,7 @@ class UltraQuantSpotBot:
             "killer3TradesHistory": self.killer3_trades_history,
             "scalpTradesHistory": self.scalp_trades_history,
             "manualTradesHistory": user_manual_trades,
+            "manualDexPending": [d for d in getattr(self, "pending_dex_prompts", []) if eff_lower and str(d.get("wallet") or "").lower() == eff_lower],
             "latestSignal": self.latest_signal,
            "botThought": ai_thoughts,
             "ownerRealCapital": round(self.owner_real_capital, 2),
@@ -2397,22 +2563,22 @@ class UltraQuantSpotBot:
         self.ts_stage = "IDLE"
         self.tb_active = False
 
-    def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr=""):
+    def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr="", tx_hash="", filled_sol=0.0, onchain_verified=False):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         if not w_low:
             return "Wallet address required."
-        target_price = self.live_price if order_type == "MARKET" or limit_price <= 0 else limit_price
+        target_price = self.live_price if limit_price <= 0 else float(limit_price)
         if amount_usdt <= 0 or target_price <= 0:
             return "Invalid order amount or live SOL price unavailable."
         avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-        if avail_bal < amount_usdt:
+        if (not onchain_verified) and avail_bal < amount_usdt:
             amount_usdt = avail_bal
         if amount_usdt <= 0:
             return "Insufficient USDT balance on backend for this wallet." 
         fee = amount_usdt * self.taker_fee_pct
         self.credit_owner_fee(fee)
         net_invest = amount_usdt - fee
-        sol_bought = net_invest / target_price
+        sol_bought = float(filled_sol) if float(filled_sol or 0.0) > 0 else (net_invest / target_price)
         pos_id = "MAN_" + str(uuid.uuid4())[:6]
         manual_pos = {
             "id": pos_id,
@@ -2421,11 +2587,13 @@ class UltraQuantSpotBot:
             "subTrade": 0,
             "label": f"WALLET {order_type} BUY",
             "side": "BUY",
-            "entryPrice": round(target_price, 2),
+            "entryPrice": round(target_price, 4),
             "solAmount": round(sol_bought, 4),
             "invested": round(amount_usdt, 2),
             "orderType": order_type,
             "isManualWallet": True,
+            "txHash": str(tx_hash or ""),
+            "onChainVerified": bool(onchain_verified),
             "status": "FILLED",
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
@@ -2434,11 +2602,13 @@ class UltraQuantSpotBot:
             "orderId": pos_id,
             "wallet": w_low,
             "side": "BUY",
-            "price": round(target_price, 2),
+            "price": round(target_price, 4),
             "solAmount": round(sol_bought, 4),
             "invested": round(amount_usdt, 2),
             "fee": round(fee, 4),
             "profit": 0.0,
+            "txHash": str(tx_hash or ""),
+            "onChainVerified": bool(onchain_verified),
             "execType": f"{order_type}_BUY_FILLED",
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
@@ -2568,9 +2738,10 @@ class UltraQuantSpotBot:
                     asyncio.create_task(self.db_save_engine_trade(db_t_rec))
                 asyncio.create_task(self.db_sync_state())
 
-    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr=""):
+    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not w_low or len(self.wallet_active_positions) == 0 or self.live_price <= 0:
+        eff_exit_price = float(exit_price) if float(exit_price or 0.0) > 0 else float(self.live_price)
+        if not w_low or len(self.wallet_active_positions) == 0 or eff_exit_price <= 0:
             return
 
         target_positions = []
@@ -2598,7 +2769,7 @@ class UltraQuantSpotBot:
         if sold_sol <= 0:
             return
 
-        gross_value = sold_sol * self.live_price
+        gross_value = sold_sol * eff_exit_price
         fee = gross_value * self.taker_fee_pct
         self.credit_owner_fee(fee)
         net_value = gross_value - fee
@@ -2684,11 +2855,13 @@ class UltraQuantSpotBot:
             "orderId": "MAN_S_" + (str(pos_id) if pos_id else str(uuid.uuid4())[:6]),
             "wallet": w_low,
             "side": "SELL",
-            "price": round(self.live_price, 2),
+            "price": round(eff_exit_price, 4),
             "solAmount": round(sold_sol, 4),
             "fee": round(fee, 4),
             "profit": round(user_net_profit, 4),
             "realizedPnl": round(user_net_profit, 4),
+            "txHash": str(tx_hash or ""),
+            "onChainVerified": bool(onchain_verified),
             "execType": "MARKET_SELL_FILLED",
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
@@ -2872,10 +3045,15 @@ class UltraQuantSpotBot:
         o_id = ord_data.get("orderId") or ("ORD_" + str(uuid.uuid4())[:6])
 
         if o_type == "MARKET":
+            tx_h = str(ord_data.get("txHash") or "")
+            oc_ver = bool(ord_data.get("onChainVerified", False))
+            ex_p = float(ord_data.get("execPrice") or ord_data.get("exitPrice") or self.live_price)
+            f_sol = float(ord_data.get("filledSol") or 0.0)
+            p_id = ord_data.get("posId")
             if side == "BUY":
-                return self.execute_manual_buy(amt, "MARKET", self.live_price, w_low)
+                return self.execute_manual_buy(amt, "MARKET", ex_p, w_low, tx_hash=tx_h, filled_sol=f_sol, onchain_verified=oc_ver)
             else:
-                self.execute_manual_sell(pos_id=None, sell_amount_sol=amt, wallet_addr=w_low)
+                self.execute_manual_sell(pos_id=p_id, sell_amount_sol=amt, wallet_addr=w_low, tx_hash=tx_h, exit_price=ex_p, onchain_verified=oc_ver)
             return None
 
         initial_cur_p = round(self.live_price, 2)
@@ -3176,6 +3354,7 @@ class UltraQuantSpotBot:
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
                     self.manual_trades_history.insert(0, t_rec)
+                    self.queue_manual_dex_prompt(w_low, "BUY", invest_amt, sol_qty, self.live_price, "AUTO_LOOP", t_rec["orderId"])
                     db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP|{w_low}"
                     asyncio.create_task(self.db_save_buy({
@@ -3245,6 +3424,7 @@ class UltraQuantSpotBot:
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
                     self.manual_trades_history.insert(0, t_rec)
+                    self.queue_manual_dex_prompt(w_low, "SELL", round(net_ret, 2), sold_sol, self.live_price, "AUTO_LOOP", t_rec["orderId"])
                     db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP_EXIT|{w_low}"
                     if not ord.get("autoRepeat", True):
@@ -5094,6 +5274,7 @@ class UltraQuantSpotBot:
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
                     self.manual_trades_history.insert(0, t_record)
+                    self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, lim_p, "LIMIT", pos_id)
                     db_pos = dict(manual_pos)
                     db_pos["label"] = f"{manual_pos['label']}|{w_low}"
                     db_tr = dict(t_record)
@@ -5131,6 +5312,7 @@ class UltraQuantSpotBot:
                     }
                     self.manual_trades_history.insert(0, t_record)
                     self.manual_trades_history = self.manual_trades_history[:200]
+                    self.queue_manual_dex_prompt(w_low, "SELL", round(net_val, 2), sold_sol, lim_p, "LIMIT", t_record["orderId"])
                     db_tr = dict(t_record)
                     db_tr["execType"] = f"LIMIT_SELL_FILLED|{w_low}"
                     asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
@@ -5178,6 +5360,7 @@ class UltraQuantSpotBot:
                             }
                             self.manual_trades_history.insert(0, t_record)
                             self.manual_trades_history = self.manual_trades_history[:200]
+                            self.queue_manual_dex_prompt(w_low, "SELL", round(net_val, 2), sold_sol, cur_p, "TRAILING_STOP", t_record["orderId"])
                             db_tr = dict(t_record)
                             db_tr["execType"] = f"TRAILING_SELL_FILLED|{w_low}"
                             asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
@@ -5237,6 +5420,7 @@ class UltraQuantSpotBot:
                             }
                             self.manual_trades_history.insert(0, t_record)
                             self.manual_trades_history = self.manual_trades_history[:200]
+                            self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, cur_p, "TRAILING_STOP", pos_id)
                             db_pos = dict(manual_pos)
                             db_pos["label"] = f"{manual_pos['label']}|{w_low}"
                             db_tr = dict(t_record)
@@ -5262,6 +5446,27 @@ class UltraQuantSpotBot:
                         ord["price"] = req_lim
                         ord["entryPrice"] = req_lim
                         ord["statusText"] = f"LIMIT {side_str} @ ${req_lim}"
+                        lbl_lim = f"ORD|LIMIT|{side_str}|{ord.get('callbackPct', 1.0)}|{ord.get('activationPrice', cur_p)}|{ord.get('stopPrice', 0.0)}|{req_lim}|{1 if ord.get('isActivated') else 0}|{w_low}"
+                        asyncio.create_task(self.db_save_buy({
+                            "id": str(ord.get("id")),
+                            "round": 0,
+                            "subTrade": 0,
+                            "label": lbl_lim,
+                            "entryPrice": req_lim,
+                            "solAmount": float(ord.get("solAmount", 0.0)),
+                            "invested": float(ord.get("invested", 0.0)),
+                            "isMacro": False,
+                            "targetPrice": float(ord.get("stopPrice", req_lim))
+                        }, {
+                            "order_id": str(ord.get("id")) + "_TRIG2LIM",
+                            "side": "EDIT",
+                            "price": req_lim,
+                            "sol_amount": 0.0,
+                            "fee": 0.0,
+                            "profit": 0.0,
+                            "round": 0,
+                            "exec_type": f"TRIGGER_TO_LIMIT|{w_low}"
+                        }))
                         asyncio.create_task(manager.broadcast(""))
                         continue
                     if ord in self.wallet_open_orders:
@@ -5294,6 +5499,7 @@ class UltraQuantSpotBot:
                         }
                         self.manual_trades_history.insert(0, t_record)
                         self.manual_trades_history = self.manual_trades_history[:200]
+                        self.queue_manual_dex_prompt(w_low, "SELL", round(net_val, 2), sold_sol, exec_fill_p, "TRIGGER", t_record["orderId"])
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"TRIGGER_SELL_FILLED|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
@@ -5337,6 +5543,7 @@ class UltraQuantSpotBot:
                         }
                         self.manual_trades_history.insert(0, t_record)
                         self.manual_trades_history = self.manual_trades_history[:200]
+                        self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, exec_fill_p, "TRIGGER", pos_id)
                         db_pos = dict(manual_pos)
                         db_pos["label"] = f"{manual_pos['label']}|{w_low}"
                         db_tr = dict(t_record)
@@ -5394,6 +5601,7 @@ class UltraQuantSpotBot:
                         }
                         self.manual_trades_history.insert(0, t_record)
                         self.manual_trades_history = self.manual_trades_history[:200]
+                        self.queue_manual_dex_prompt(w_low, "SELL", round(net_val, 2), sold_sol, cur_p, "OCO", t_record["orderId"])
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
@@ -5453,6 +5661,7 @@ class UltraQuantSpotBot:
                             "timestamp": datetime.now(timezone.utc).isoformat()
                         }
                         self.manual_trades_history.insert(0, t_record)
+                        self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, fill_target_p, "OCO", pos_id)
                         db_pos = dict(manual_pos)
                         db_pos["label"] = f"{manual_pos['label']}|{w_low}"
                         db_tr = dict(t_record)
@@ -5573,15 +5782,22 @@ class ConnectionManager:
     def __init__(self):
         self.active_connections = []
         self.connection_wallets = {}
+        self.connection_verified_wallets = {}
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
 
+    def set_verified_wallet(self, websocket: WebSocket, wallet_addr: str):
+        w_low = str(wallet_addr or "").lower().strip()
+        if w_low:
+            self.connection_verified_wallets[websocket] = w_low
+
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
         self.connection_wallets.pop(websocket, None)
+        self.connection_verified_wallets.pop(websocket, None)
 
     def set_wallet(self, websocket: WebSocket, wallet: str):
         w_clean = str(wallet or "").strip()
@@ -5616,16 +5832,52 @@ def health():
 def get_bot_status(wallet: str = ""):
     return bot.get_state(wallet)
 
-def fetch_onchain_shine_balance(wallet_addr: str) -> float:
+@app.get("/api/auth/nonce/{wallet}")
+async def get_auth_nonce(wallet: str):
+    w_raw = str(wallet or "").strip()
+    if not w_raw or not Web3.is_address(w_raw):
+        return {"success": False, "error": "Valid wallet required"}
+    w_cs = Web3.to_checksum_address(w_raw)
+    w_low = w_cs.lower()
+    nonce = uuid.uuid4().hex
+    now_ts = int(time.time())
+    msg_text = f"Shine Protocol Auth\nWallet: {w_cs}\nNonce: {nonce}\nIssued: {now_ts}"
+    auth_nonces[w_low] = {"message": msg_text, "expires": now_ts + 300}
+    return {"success": True, "nonce": nonce, "message": msg_text}
+
+@app.post("/api/auth/verify")
+async def verify_auth_signature(request: Request):
+    try:
+        body = await request.json()
+        w_raw = str(body.get("wallet") or "").strip()
+        sig = str(body.get("signature") or "").strip()
+        if not w_raw or not Web3.is_address(w_raw) or not sig:
+            return {"success": False, "error": "Wallet and signature required"}
+        if not w3_deploy:
+            return {"success": False, "error": "Web3 signature verifier unavailable"}
+        w_low = w_raw.lower()
+        entry = auth_nonces.pop(w_low, None)
+        if not entry or int(entry.get("expires", 0)) < int(time.time()):
+            return {"success": False, "error": "Nonce expired or missing"}
+        from eth_account.messages import encode_defunct
+        recovered = w3_deploy.eth.account.recover_message(encode_defunct(text=entry["message"]), signature=sig)
+        if str(recovered or "").lower() != w_low:
+            return {"success": False, "error": "Signature mismatch"}
+        tok, exp_ts = create_wallet_session_token(w_low)
+        return {"success": True, "sessionToken": tok, "expiresAt": exp_ts, "wallet": w_low}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+def fetch_onchain_shine_balance(wallet_addr: str):
     if not w3_deploy or not Web3.is_address(wallet_addr) or not Web3.is_address(bot.shine_token_address):
-        return 0.0
+        return None
     try:
         abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
         token = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.shine_token_address), abi=abi)
         raw = token.functions.balanceOf(Web3.to_checksum_address(wallet_addr)).call()
         return round(float(raw) / 1e18, 4)
     except Exception:
-        return 0.0
+        return None
 
 @app.get("/api/airdrop/{wallet}")
 async def get_airdrop_data(wallet: str):
@@ -5633,12 +5885,13 @@ async def get_airdrop_data(wallet: str):
     onchain_shine = await asyncio.to_thread(fetch_onchain_shine_balance, w_lower)
     if w_lower in airdrop_user_store:
         obj = dict(airdrop_user_store[w_lower])
-        prev_onchain = float(obj.get("lastOnchainShine", onchain_shine))
-        delta_onchain = round(onchain_shine - prev_onchain, 4)
-        if abs(delta_onchain) > 0.0001 and onchain_shine > 0:
-            obj["shineBalance"] = max(0.0, round(float(obj.get("shineBalance", 0.0)) + delta_onchain, 4))
-            obj["lastOnchainShine"] = onchain_shine
-            airdrop_user_store[w_lower] = obj
+        if onchain_shine is not None:
+            prev_onchain = float(obj.get("lastOnchainShine", onchain_shine))
+            delta_onchain = round(onchain_shine - prev_onchain, 4)
+            if abs(delta_onchain) > 0.0001:
+                obj["shineBalance"] = max(0.0, round(float(obj.get("shineBalance", 0.0)) + delta_onchain, 4))
+                obj["lastOnchainShine"] = onchain_shine
+                airdrop_user_store[w_lower] = obj
         return obj
     try:
         async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
@@ -5652,12 +5905,17 @@ async def get_airdrop_data(wallet: str):
                         stored_bal = float(row.get("invested") or 0.0)
                         prev_onchain = extra.get("lastOnchainShine", None)
                         if prev_onchain is None:
-                            eff_bal = stored_bal if (stored_bal > 0 or len(extra.get("ordersHistory", [])) > 0) else onchain_shine
-                            saved_onchain = onchain_shine
+                            eff_onchain = onchain_shine if onchain_shine is not None else 0.0
+                            eff_bal = stored_bal if (stored_bal > 0 or len(extra.get("ordersHistory", [])) > 0) else eff_onchain
+                            saved_onchain = eff_onchain
                         else:
-                            delta_onchain = round(onchain_shine - float(prev_onchain), 4)
-                            eff_bal = max(0.0, round(stored_bal + delta_onchain, 4)) if (abs(delta_onchain) > 0.0001 and onchain_shine > 0) else stored_bal
-                            saved_onchain = onchain_shine if onchain_shine > 0 else float(prev_onchain)
+                            if onchain_shine is not None:
+                                delta_onchain = round(onchain_shine - float(prev_onchain), 4)
+                                eff_bal = max(0.0, round(stored_bal + delta_onchain, 4)) if abs(delta_onchain) > 0.0001 else stored_bal
+                                saved_onchain = onchain_shine
+                            else:
+                                eff_bal = stored_bal
+                                saved_onchain = float(prev_onchain)
                         obj = {
                             "success": True,
                             "shineBalance": eff_bal,
@@ -5671,7 +5929,8 @@ async def get_airdrop_data(wallet: str):
                         return obj
     except Exception:
         pass
-    return {"success": True, "shineBalance": onchain_shine, "lastOnchainShine": onchain_shine, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
+    safe_onchain = onchain_shine if onchain_shine is not None else 0.0
+    return {"success": True, "shineBalance": safe_onchain, "lastOnchainShine": safe_onchain, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
 
 async def persist_airdrop_user(w_lower, obj):
     airdrop_user_store[w_lower] = obj
@@ -5691,16 +5950,17 @@ async def persist_airdrop_user(w_lower, obj):
     except Exception:
         pass
 
+airdrop_wallet_locks = {}
+
 async def credit_owner_shine_fee(fee_amt):
     if fee_amt <= 0:
         return
-    bot.owner_shine_fee_pool = round(bot.owner_shine_fee_pool + fee_amt, 6)
-    owner_obj = await get_airdrop_data(bot.root_owner_address)
-    owner_obj["shineBalance"] = round(float(owner_obj.get("shineBalance", 0.0)) + fee_amt, 6)
-    await persist_airdrop_user(bot.root_owner_address, owner_obj)
-    asyncio.create_task(bot.db_save_global_div_state())
-
-airdrop_wallet_locks = {}
+    async with get_airdrop_lock(bot.root_owner_address):
+        bot.owner_shine_fee_pool = round(bot.owner_shine_fee_pool + fee_amt, 6)
+        owner_obj = await get_airdrop_data(bot.root_owner_address)
+        owner_obj["shineBalance"] = round(float(owner_obj.get("shineBalance", 0.0)) + fee_amt, 6)
+        await persist_airdrop_user(bot.root_owner_address, owner_obj)
+        asyncio.create_task(bot.db_save_global_div_state())
 
 def get_airdrop_lock(w_lower):
     lk = airdrop_wallet_locks.get(w_lower)
@@ -5718,6 +5978,8 @@ async def airdrop_buy_product(request: Request):
         qty = min(1000, max(1, int(body.get("qty") or 1)))
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
+            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_buy_locked(wallet, prod_id, qty)
     except Exception as e:
@@ -5788,6 +6050,8 @@ async def airdrop_sell_product(request: Request):
         hold_id = str(body.get("holdId") or "").strip()
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
+            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_sell_locked(wallet, idx, hold_id)
     except Exception as e:
@@ -5871,6 +6135,8 @@ async def airdrop_physical_claim(request: Request):
         ship_addr = str(body.get("address") or "").strip()
         if not wallet or not Web3.is_address(wallet) or not full_name or not phone or not ship_addr:
             return {"success": False, "error": "Valid wallet, name, phone and shipping address are required"}
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
+            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr)
     except Exception as e:
@@ -6052,7 +6318,7 @@ async def create_claim_voucher(request: Request):
         try:
             chain_id = int(w3_deploy.eth.chain_id)
         except Exception:
-            chain_id = 97
+            chain_id = 56 if IS_MAINNET else 97
         deadline = int(datetime.now(timezone.utc).timestamp()) + 600
 
         raw_hash = Web3.solidity_keccak(
@@ -6107,8 +6373,11 @@ async def websocket_endpoint(websocket: WebSocket):
                         bot.is_paused = False
                 elif action in ["SET_WALLET", "CONNECT_WALLET", "SYNC_WALLET"]:
                     w_req = str(msg.get("walletAddress") or "").strip()
+                    s_tok = str(msg.get("sessionToken") or "").strip()
                     if w_req:
                         manager.set_wallet(websocket, w_req)
+                        if verify_wallet_session_token(s_tok, w_req):
+                            manager.set_verified_wallet(websocket, w_req)
                         sock_w = w_req
                         if Web3.is_address(w_req):
                             bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
@@ -6135,6 +6404,42 @@ async def websocket_endpoint(websocket: WebSocket):
                     manager.set_wallet(websocket, "")
                     sock_w = ""
                     await websocket.send_text(json.dumps(bot.get_state("")))
+                def _ws_wallet_authorized(w_addr):
+                    if not REQUIRE_WALLET_AUTH:
+                        return True
+                    w_l = str(w_addr or "").lower().strip()
+                    if not w_l:
+                        return False
+                    s_tok = str(msg.get("sessionToken") or "").strip()
+                    if verify_wallet_session_token(s_tok, w_l):
+                        manager.set_verified_wallet(websocket, w_l)
+                        return True
+                    return manager.connection_verified_wallets.get(websocket, "") == w_l
+
+                if action == "CONFIRM_MANUAL_DEX_TX":
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                        continue
+                    tx_h = str(msg.get("txHash") or "").strip()
+                    rec_id = str(msg.get("recordId") or "").strip()
+                    prm_id = str(msg.get("promptId") or "").strip()
+                    ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
+                    if not ver.get("verified"):
+                        await websocket.send_text(json.dumps({"tradeError": ver.get("error", "On-chain DEX confirmation failed")}))
+                        continue
+                    w_low = sock_w.lower()
+                    bot.pending_dex_prompts = [d for d in bot.pending_dex_prompts if d.get("promptId") != prm_id]
+                    for p in bot.wallet_active_positions:
+                        if str(p.get("wallet") or "").lower() == w_low and (str(p.get("id")) == rec_id or not rec_id):
+                            p["txHash"] = tx_h
+                            p["onChainVerified"] = True
+                            break
+                    for tr in bot.manual_trades_history:
+                        if str(tr.get("wallet") or "").lower() == w_low and (str(tr.get("orderId")) == rec_id or not rec_id):
+                            tr["txHash"] = tx_h
+                            tr["onChainVerified"] = True
+                            break
+                    await websocket.send_text(json.dumps(bot.get_state(sock_w)))
                 elif action in ["UPGRADE_CAPITAL", "USER_LEVEL_UP"]:
                     sender_wallet = str(msg.get("walletAddress") or "").lower().strip()
                     prog_code = str(msg.get("program") or "V1").upper()
@@ -6259,7 +6564,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         for p in list(bot.vip_bot_positions.get(b_target.lower(), [])):
                             bot.execute_vip_bot_sell(b_target.lower(), p, force=True)
                 elif action == "EDIT_ORDER_PRICE":
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
@@ -6282,7 +6588,8 @@ async def websocket_endpoint(websocket: WebSocket):
                                 }))
                                 break
                 elif action == "SET_TPSL":
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
@@ -6310,7 +6617,21 @@ async def websocket_endpoint(websocket: WebSocket):
                     if not sock_w:
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
+                    if not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required. Please sign login message in your wallet."}))
+                        continue
                     msg["walletAddress"] = sock_w
+                    is_mkt_exec = action in ["MANUAL_BUY", "MANUAL_SELL"] or (action in ["CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER"] and str(msg.get("orderType", "MARKET")).upper() == "MARKET")
+                    if is_mkt_exec and w3_deploy:
+                        tx_h = str(msg.get("txHash") or "").strip()
+                        if not tx_h:
+                            await websocket.send_text(json.dumps({"tradeError": "On-chain PancakeSwap transaction hash required for Manual Market trades."}))
+                            continue
+                        ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
+                        if not ver.get("verified"):
+                            await websocket.send_text(json.dumps({"tradeError": ver.get("error", "PancakeSwap on-chain verification failed.")}))
+                            continue
+                        msg["onChainVerified"] = True
                     err_msg = await bot.create_advanced_order(msg)
                     if err_msg:
                         await websocket.send_text(json.dumps({"tradeError": err_msg}))
@@ -6318,12 +6639,14 @@ async def websocket_endpoint(websocket: WebSocket):
                         bot.recalc_manual_balance(sock_w)
                         await websocket.send_text(json.dumps(bot.get_state(sock_w)))
                 elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     s_id = msg.get("slotId", "ALL")
                     bot.cancel_auto_loop_slot(s_id, sock_w)
                 elif action in ["CREATE_AUTO_LOOP", "EDIT_AUTO_LOOP"]:
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     u_amt = float(msg.get("amount", 10.0))
                     b_trig = float(msg.get("buyTrigger", 100.0))
@@ -6334,7 +6657,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     s_id = msg.get("slotId", None)
                     bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w)
                 elif action == "START_COPY_TRADE":
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     w_low = sock_w.lower()
                     c_amt = float(msg.get("amount", 10.0))
@@ -6398,7 +6722,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         "exec_type": f"COPY_{c_type}_RESERVED|{w_low}"
                     }))
                 elif action == "CLOSE_COPY_TRADE":
-                    if not sock_w:
+                    if not sock_w or not _ws_wallet_authorized(sock_w):
+                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
                         continue
                     w_low = sock_w.lower()
                     s_id = str(msg.get("subId", ""))
@@ -6786,6 +7111,15 @@ async def deploy_all_system(request: Request, admin_key: str = ""):
     shine_vault_address = receipt_vault.contractAddress
 
     core_deployed = w3_deploy.eth.contract(address=shine_core_address, abi=core_interface['abi'])
+    if sender.lower() == bot.root_owner_address.lower() and Web3.is_address(bot.shine_token_address):
+        nonce_tok = w3_deploy.eth.get_transaction_count(sender, 'pending')
+        tx_tok = core_deployed.functions.setShineToken(Web3.to_checksum_address(bot.shine_token_address)).build_transaction({
+            'from': sender,
+            'nonce': nonce_tok,
+            'gas': 200000,
+            'gasPrice': gas_price
+        })
+        send_signed_tx(tx_tok, deployer_key)
     nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
     tx_link = core_deployed.functions.setVaults(
         Web3.to_checksum_address("0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138"),
