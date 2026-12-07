@@ -344,9 +344,33 @@ class UltraQuantSpotBot:
                     dec = int(usdt_c.functions.decimals().call())
                 except Exception:
                     dec = 18
-                return round(float(raw_bal) / (10 ** dec), 2)
+                val = round(float(raw_bal) / (10 ** dec), 2)
+                if val > 0.0:
+                    return val
+                break
             except Exception:
                 continue
+        candidate_tokens = [self.bsc_usdt_address]
+        if DEFAULT_USDT_ADDR.lower() != str(self.bsc_usdt_address or "").lower():
+            candidate_tokens.append(DEFAULT_USDT_ADDR)
+        call_data = "0x70a08231" + str(wallet_addr).lower().replace("0x", "").zfill(64)
+        for tok in candidate_tokens:
+            for rpc_url in fallback_urls:
+                try:
+                    import urllib.request as _ureq
+                    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": tok, "data": call_data}, "latest"]}).encode("utf-8")
+                    req = _ureq.Request(rpc_url, data=body, headers={"Content-Type": "application/json", "User-Agent": "ShineBot/1.0"})
+                    with _ureq.urlopen(req, timeout=8) as r_rpc:
+                        j_rpc = json.loads(r_rpc.read().decode("utf-8"))
+                    hex_res = j_rpc.get("result", "")
+                    if hex_res and hex_res != "0x":
+                        raw_int = int(hex_res, 16)
+                        val_rpc = round(float(raw_int) / 1e18, 2)
+                        if val_rpc > 0.0:
+                            return val_rpc
+                        break
+                except Exception:
+                    continue
         return 0.0
 
     def fetch_wallet_usdt_balance_exact(self, wallet_addr):
@@ -6518,6 +6542,40 @@ async def reset_fresh_contract_state(key: str = ""):
     await bot.db_sync_state(force=True)
     await manager.broadcast("")
     return {"status": "SUCCESS", "totalUserCapital": bot.total_user_capital, "activeUsers": bot.home_pool_users}
+
+@app.get("/api/owner/sync-capital")
+async def sync_owner_capital_now():
+    raw_bal = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
+    capped = bot.compute_capped_owner_capital(raw_bal)
+    if capped > 0.0 or bot.owner_real_capital <= 0.0:
+        bot.owner_real_capital = capped
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as s_now:
+            slots_cap = await bot.fetch_real_vault_capital_from_slots(s_now)
+        if slots_cap is not None:
+            bot.total_user_capital = round(slots_cap + bot.owner_real_capital, 2)
+        elif bot.owner_real_capital > 0.0:
+            bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+    except Exception:
+        if bot.owner_real_capital > 0.0:
+            bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+    bot.recalc_bot_usdt_balance()
+    bot.check_and_trigger_fund_tiers()
+    try:
+        await bot.db_sync_state(force=True)
+        await manager.broadcast("")
+    except Exception:
+        pass
+    return {
+        "ownerAddress": bot.root_owner_address,
+        "usdtToken": bot.bsc_usdt_address,
+        "rawOnChainUsdt": raw_bal,
+        "ownerRealCapital": bot.owner_real_capital,
+        "ownerBotMaxCap": bot.owner_bot_max_capital,
+        "totalCapital": bot.total_user_capital,
+        "usdtBalance": round(bot.usdt_balance, 2),
+        "isStandbyBackup": bool(getattr(bot, "is_standby_backup", False)),
+    }
 
 @app.on_event("startup")
 async def startup_event():
