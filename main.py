@@ -11,6 +11,7 @@ import aiohttp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+import math
 import threading
 
 NETWORK_MODE = os.environ.get("NETWORK_MODE", "TESTNET").upper().strip()
@@ -25,6 +26,10 @@ DEFAULT_WBNB_ADDR = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" if IS_MAINNET e
 DEFAULT_TARGET_TOKEN = "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF" if IS_MAINNET else DEFAULT_WBNB_ADDR
 BSCSCAN_BASE = "https://bscscan.com" if IS_MAINNET else "https://testnet.bscscan.com"
 tx_nonce_lock = threading.Lock()
+tx_nonce_cursor = {}
+MAX_USERS_PER_BATCH = 1000
+MAX_BATCH_TRADE_USDT = 20000.0
+MIN_USER_TRADE_USDT = 8.0
 
 try:
     from web3 import Web3
@@ -613,7 +618,9 @@ class UltraQuantSpotBot:
             deadline = int(time.time()) + 180
             min_gwei = "0.1" if IS_MAINNET else "1"
             with tx_nonce_lock:
-                nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                rpc_nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                prev_nonce = tx_nonce_cursor.get(acct.address.lower(), rpc_nonce)
+                nonce = max(rpc_nonce, prev_nonce)
                 gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
                 if best_mode == "MULTI":
                     fn_call = vault_c.functions.executeVaultSwapMulti(
@@ -632,7 +639,12 @@ class UltraQuantSpotBot:
                     "gasPrice": gas_price,
                     "chainId": w3_deploy.eth.chain_id
                 })
-                tx_hash, receipt = send_signed_tx(tx, BOT_EXECUTOR_KEY)
+                signed_tx = w3_deploy.eth.account.sign_transaction(tx, private_key=BOT_EXECUTOR_KEY)
+                raw_tx = getattr(signed_tx, "raw_transaction", getattr(signed_tx, "rawTransaction", None))
+                sent_hash = w3_deploy.eth.send_raw_transaction(raw_tx)
+                tx_nonce_cursor[acct.address.lower()] = nonce + 1
+            receipt = w3_deploy.eth.wait_for_transaction_receipt(sent_hash, timeout=120)
+            tx_hash = sent_hash.hex()
             if int(getattr(receipt, "status", 0)) == 1:
                 self.last_dex_tx_hash = tx_hash
                 self.last_dex_error = ""
@@ -691,7 +703,9 @@ class UltraQuantSpotBot:
             deadline = int(time.time()) + 180
             min_gwei = "0.1" if IS_MAINNET else "1"
             with tx_nonce_lock:
-                nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                rpc_nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                prev_nonce = tx_nonce_cursor.get(acct.address.lower(), rpc_nonce)
+                nonce = max(rpc_nonce, prev_nonce)
                 gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
                 tx = vault_v2_c.functions.executeVaultSwapV2(
                     v2_router_cs, token_in, token_out, best_v2_path, amount_in_wei, min_out_wei, owner_fee_wei, deadline
@@ -702,7 +716,12 @@ class UltraQuantSpotBot:
                     "gasPrice": gas_price,
                     "chainId": w3_deploy.eth.chain_id
                 })
-                tx_hash, receipt = send_signed_tx(tx, BOT_EXECUTOR_KEY)
+                signed_tx = w3_deploy.eth.account.sign_transaction(tx, private_key=BOT_EXECUTOR_KEY)
+                raw_tx = getattr(signed_tx, "raw_transaction", getattr(signed_tx, "rawTransaction", None))
+                sent_hash = w3_deploy.eth.send_raw_transaction(raw_tx)
+                tx_nonce_cursor[acct.address.lower()] = nonce + 1
+            receipt = w3_deploy.eth.wait_for_transaction_receipt(sent_hash, timeout=120)
+            tx_hash = sent_hash.hex()
             if int(getattr(receipt, "status", 0)) == 1:
                 self.last_dex_tx_hash = tx_hash
                 self.last_dex_error = ""
@@ -762,8 +781,37 @@ class UltraQuantSpotBot:
         })
         self.pending_dex_prompts = self.pending_dex_prompts[:50]
 
-    async def dispatch_dex_swap(self, is_buy, amount_in_human, owner_fee_human=0.0):
-        return await asyncio.to_thread(self._execute_vault_swap_sync, is_buy, amount_in_human, owner_fee_human)
+    def compute_pool_batches(self, total_amount_in, is_buy=True, active_users=None, owner_fee_total=0.0):
+        amt = float(total_amount_in or 0.0)
+        fee_tot = float(owner_fee_total or 0.0)
+        if amt <= 0:
+            return []
+        users_cnt = max(1, int(active_users if active_users is not None else getattr(self, "home_pool_users", 1)))
+        by_users = max(1, math.ceil(users_cnt / float(MAX_USERS_PER_BATCH)))
+        if is_buy:
+            usdt_equiv = amt
+        else:
+            px = float(getattr(self, "live_price", 0.0) or 0.0)
+            usdt_equiv = (amt * px) if px > 0 else amt
+        by_usdt = max(1, math.ceil(usdt_equiv / float(MAX_BATCH_TRADE_USDT)))
+        batch_count = max(1, by_users, by_usdt)
+        per_amt = amt / batch_count
+        per_fee = fee_tot / batch_count
+        return [(per_amt, per_fee) for _ in range(batch_count)]
+
+    async def dispatch_dex_swap(self, is_buy, amount_in_human, owner_fee_human=0.0, active_users=None):
+        batches = self.compute_pool_batches(amount_in_human, is_buy=is_buy, active_users=active_users, owner_fee_total=owner_fee_human)
+        if len(batches) <= 1:
+            return await asyncio.to_thread(self._execute_vault_swap_sync, is_buy, amount_in_human, owner_fee_human)
+        tasks = [
+            asyncio.to_thread(self._execute_vault_swap_sync, is_buy, b_amt, b_fee)
+            for b_amt, b_fee in batches
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, dict) and r.get("status") == "CONFIRMED":
+                return r
+        return results[0] if results else {"status": "SKIPPED", "txHash": ""}
 
     async def db_save_global_div_state(self):
         try:
@@ -1541,13 +1589,13 @@ class UltraQuantSpotBot:
                                     if is_sell_trade:
                                         spot_closed_profit += p_val
 
-                            self.trades_history = all_logs[:200]
-                            self.spot_trades_history = bot_logs[:200]
-                            self.micro_trades_history = micro_logs[:200]
-                            self.killer2_trades_history = killer2_logs[:200]
-                            self.killer3_trades_history = killer3_logs[:200]
-                            self.hyper_trades_history = hyper_logs[:200]
-                            self.singularity_trades_history = sng_logs[:200]
+                            self.trades_history = all_logs[:2000]
+                            self.spot_trades_history = bot_logs[:2000]
+                            self.micro_trades_history = micro_logs[:2000]
+                            self.killer2_trades_history = killer2_logs[:2000]
+                            self.killer3_trades_history = killer3_logs[:2000]
+                            self.hyper_trades_history = hyper_logs[:2000]
+                            self.singularity_trades_history = sng_logs[:2000]
                             self.scalp_trades_history = scalp_logs[:200]
                             self.manual_trades_history = wallet_logs[:200]
 
@@ -2293,7 +2341,7 @@ class UltraQuantSpotBot:
             "hyperPoolActive": self.total_user_capital >= 120.0,
             "ownerFeePool": round(self.owner_fee_pool, 6),
             "hyperPoolUsers": max(1, int(getattr(self, "hyper_pool_users", 1))),
-            "hyperPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.hyper_positions), 2),
+            "hyperPoolBalance": round(max(sum(p.get("invested", 0.0) for p in self.hyper_positions), self.get_tier_config(bot_id="hyper")["bot_fund"]) if self.total_user_capital >= 120.0 else 0.0, 2),
             "hyperUserInvestment": round(self.total_user_capital, 2),
             "hyperTradeSize": round(self.get_tier_config(bot_id="hyper")["size"], 2),
             "hyperTbActive": self.hyper_tb_active,
@@ -2325,7 +2373,7 @@ class UltraQuantSpotBot:
             "singularityTsLow": sng_ts_l,
             "singularityTrailingStage": sng_stg,
             "microPoolUsers": getattr(self, "micro_pool_users", 1),
-            "microPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.micro_positions), 2),
+            "microPoolBalance": round(max(sum(p.get("invested", 0.0) for p in self.micro_positions), self.get_tier_config(bot_id="micro")["bot_fund"]) if self.total_user_capital >= 24.0 else 0.0, 2),
             "microUserInvestment": round(self.total_user_capital, 2),
             "microUserDailyPnl": round(self.micro_realized_pnl / max(1, getattr(self, "micro_pool_users", 1)), 4),
             "microPositions": self.micro_positions,
@@ -2341,7 +2389,7 @@ class UltraQuantSpotBot:
             "hyperTbLowest": round(self.hyper_tb_lowest, 2),
             "hyperLastRefPrice": round(self.hyper_last_ref_price, 2),
             "killer2PoolUsers": getattr(self, "killer2_pool_users", 1),
-            "killer2PoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.killer2_positions), 2),
+            "killer2PoolBalance": round(max(sum(p.get("invested", 0.0) for p in self.killer2_positions), self.get_tier_config(bot_id="killer2")["bot_fund"]) if self.total_user_capital >= 48.0 else 0.0, 2),
             "killer2UserInvestment": round(self.total_user_capital, 2),
             "killer2UserDailyPnl": round(self.killer2_realized_pnl / max(1, getattr(self, "killer2_pool_users", 1)), 4),
             "killer2Positions": self.killer2_positions,
@@ -2349,7 +2397,7 @@ class UltraQuantSpotBot:
             "killer2TotalTrades": self.killer2_total_trades,
             "killer2IdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
             "killer3PoolUsers": getattr(self, "killer3_pool_users", 1),
-            "killer3PoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.killer3_positions), 2),
+            "killer3PoolBalance": round(max(sum(p.get("invested", 0.0) for p in self.killer3_positions), self.get_tier_config(bot_id="killer3")["bot_fund"]) if self.total_user_capital >= 80.0 else 0.0, 2),
             "killer3UserInvestment": round(self.total_user_capital, 2),
             "killer3UserDailyPnl": round(self.killer3_realized_pnl / max(1, getattr(self, "killer3_pool_users", 1)), 4),
             "killer3Positions": self.killer3_positions,
@@ -2358,7 +2406,7 @@ class UltraQuantSpotBot:
             "killer3IdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
             "singularityActive": self.total_user_capital >= 168.0,
             "singularityUsers": max(1, int(getattr(self, "singularity_users", 1))),
-            "singularityPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.singularity_positions), 2),
+            "singularityPoolBalance": round(max(sum(p.get("invested", 0.0) for p in self.singularity_positions), self.get_tier_config(bot_id="singularity")["bot_fund"]) if self.total_user_capital >= 168.0 else 0.0, 2),
             "singularityUserInvestment": round(self.total_user_capital, 2),
             "singularityTradeSize": round(self.get_tier_config(bot_id="singularity")["size"], 2),
             "singularityPositions": self.singularity_positions,
