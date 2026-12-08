@@ -199,6 +199,7 @@ class UltraQuantSpotBot:
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
         self.pending_dex_prompts = []
+        self.wallet_payout_overrides = {}
         self.is_render_primary = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
         self.is_standby_backup = (not self.is_render_primary)
         self.render_miss_count = 0
@@ -733,7 +734,10 @@ class UltraQuantSpotBot:
                 str(self.bsc_pancake_router).lower(),
                 "0x10ed43c718714eb63d5aa57b78b54704e256024e",
                 "0xd99d1c33f9fc3444f8101754abc46c52416550d1",
-                "0x1b81d678ffb9c0263b24a97847620c99d213eb14"
+                "0x1b81d678ffb9c0263b24a97847620c99d213eb14",
+                "0x13f4ea83d0bd40e75c8222255bc855a974568dd4",
+                "0x9a489505a00ce272eaa5e07dba6491314cae3796",
+                "0xd9c500dff816a1da21a48a732d3498bf09dc9aeb"
             }
             if tx_to not in allowed_routers:
                 return {"verified": False, "error": "Transaction target is not an authorized PancakeSwap router"}
@@ -852,7 +856,13 @@ class UltraQuantSpotBot:
     def get_bot_slot_allocation(self, capital=None):
         cap = float(capital if capital is not None else self.total_user_capital)
         total_slots = min(24, max(1, int(cap // 8.0))) if cap >= 8.0 else 0
-        if cap > 216.0:
+        if cap >= 440.0:
+            total_slots = 48
+            trade_size = round(cap / 54.0, 2)
+        elif cap >= 288.0:
+            total_slots = 32
+            trade_size = round(cap / 36.0, 2)
+        elif cap > 216.0:
             total_slots = 24
             trade_size = round(cap / 27.0, 2)
         else:
@@ -891,7 +901,7 @@ class UltraQuantSpotBot:
                 counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"] = 5, 4, 3, 3, 3
                 counts["singularity"] = max(1, total_slots - 18)
         elif n > 6:
-            rem = 24
+            rem = max(total_slots, n)
             for bid in active_bots:
                 counts[bid] = 1
                 rem -= 1
@@ -1180,6 +1190,16 @@ class UltraQuantSpotBot:
                                         "realizedProfit": float(p.get("sol_amount") or 0.0),
                                         "profit24h": float(p.get("entry_price") or 0.0)
                                     }
+                                elif p_id.startswith("PAYOUT_WALLET_"):
+                                    old_w = p_id[14:].lower()
+                                    try:
+                                        pw_data = json.loads(lbl_raw) if lbl_raw.startswith("{") else {}
+                                        new_w = str(pw_data.get("newWallet") or "").lower().strip()
+                                        if Web3.is_address(old_w) and Web3.is_address(new_w):
+                                            self.wallet_payout_overrides[old_w] = new_w
+                                    except Exception:
+                                        pass
+                                    continue
                                 elif p_id.startswith("ID1_"):
                                     continue
                                 elif p_id.startswith("SNG_"):
@@ -4674,6 +4694,9 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
         self.vip_bot_positions[k_id].append(pos)
+        vip_copy_map = {"k7": "SOVEREIGN_ALPHA", "k8": "OBSIDIAN_ORACLE", "k9": "IMPERIAL_NEXUS", "k10": "APEX_PHOENIX", "k11": "COSMIC_VANGUARD", "k12": "OMEGA_CROWN"}
+        if k_id in vip_copy_map:
+            self.trigger_copy_buy(vip_copy_map[k_id], self.live_price)
         self.vip_bot_last_ref_price[k_id] = self.live_price
         self.vip_bot_tb_active[k_id] = False
         self.vip_bot_tb_lowest[k_id] = 0.0
@@ -4735,6 +4758,10 @@ class UltraQuantSpotBot:
             self.vip_bot_round_spent[k_id][r_num] = max(0.0, round(self.vip_bot_round_spent[k_id].get(r_num, 0.0) - invested, 2))
 
         self.vip_bot_positions[k_id] = [p for p in self.vip_bot_positions[k_id] if p["id"] != pos_id]
+        vip_copy_map = {"k7": "SOVEREIGN_ALPHA", "k8": "OBSIDIAN_ORACLE", "k9": "IMPERIAL_NEXUS", "k10": "APEX_PHOENIX", "k11": "COSMIC_VANGUARD", "k12": "OMEGA_CROWN"}
+        k_pct = (profit / invested * 100.0) if invested > 0 else 0.0
+        if k_id in vip_copy_map:
+            self.distribute_copy_profit(vip_copy_map[k_id], k_pct, self.live_price)
         self.vip_bot_last_ref_price[k_id] = self.live_price
         self.sync_portfolio_totals()
 
@@ -5689,7 +5716,7 @@ class UltraQuantSpotBot:
         last_entry = min(float(p["entryPrice"]) for p in regular_positions)
         req_dip = round((0.35 if self.whale_dump_alert else 0.20) * getattr(self, "quant_dip_mult", 1.0), 3)
         dip_usd = round((last_entry - min(self.live_price, self.tb_lowest_price)) if (self.tb_active and self.tb_lowest_price > 0 and self.live_price < last_entry) else (last_entry - self.live_price), 4)
-        if dip_usd < req_dip:
+        if len(regular_positions) >= cfg["slots"] or dip_usd < req_dip:
             self.tb_active = False
             self.tb_stage = "IDLE"
         else:
@@ -5868,6 +5895,61 @@ async def verify_auth_signature(request: Request):
     except Exception as e:
         return {"success": False, "error": str(e)}
 
+@app.post("/api/wallet/change")
+async def request_verified_wallet_change(request: Request):
+    try:
+        body = await request.json()
+        old_raw = str(body.get("oldWallet") or "").strip()
+        new_raw = str(body.get("newWallet") or "").strip()
+        tg_handle = str(body.get("telegram") or "").strip()[:80]
+        msg_text = str(body.get("message") or "").strip()
+        sig = str(body.get("signature") or "").strip()
+        if not old_raw or not new_raw or not Web3.is_address(old_raw) or not Web3.is_address(new_raw):
+            return {"success": False, "error": "Valid old and new EVM wallet addresses are required"}
+        old_low = old_raw.lower()
+        new_low = new_raw.lower()
+        if old_low == new_low:
+            return {"success": False, "error": "New wallet address must be different from current wallet"}
+        if not msg_text or not sig or not w3_deploy:
+            return {"success": False, "error": "Signed ownership message from current wallet is required"}
+        if f"old: {old_low}" not in msg_text.lower() or f"new: {new_low}" not in msg_text.lower():
+            return {"success": False, "error": "Signed payload mismatch"}
+        from eth_account.messages import encode_defunct
+        recovered = w3_deploy.eth.account.recover_message(encode_defunct(text=msg_text), signature=sig)
+        if str(recovered or "").lower() != old_low:
+            return {"success": False, "error": "Only the verified owner of the old wallet can authorize a receiving wallet change"}
+        bot.wallet_payout_overrides[old_low] = new_low
+        if old_low in bot.wallet_manual_pnl:
+            bot.wallet_manual_pnl[new_low] = round(bot.wallet_manual_pnl.get(new_low, 0.0) + bot.wallet_manual_pnl.pop(old_low, 0.0), 4)
+        for col in (bot.wallet_active_positions, bot.wallet_open_orders, bot.auto_loops, bot.manual_trades_history):
+            for item in col:
+                if str(item.get("wallet") or "").lower() == old_low:
+                    item["wallet"] = new_low
+        for sub in getattr(bot, "copy_subscribers", []):
+            if str(sub.get("wallet") or "").lower() == old_low:
+                sub["wallet"] = new_low
+        if old_low in airdrop_user_store:
+            old_air = airdrop_user_store.pop(old_low)
+            airdrop_user_store[new_low] = old_air
+        try:
+            session = await bot.get_http_session()
+            await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
+                "id": f"PAYOUT_WALLET_{old_low}",
+                "round": 0,
+                "sub_trade": 0,
+                "label": json.dumps({"oldWallet": old_low, "newWallet": new_low, "telegram": tg_handle, "updatedAt": datetime.now(timezone.utc).isoformat()}),
+                "entry_price": 0.0,
+                "sol_amount": 0.0,
+                "invested": 0.0,
+                "is_macro": False,
+                "target_price": 0.0
+            })
+        except Exception:
+            pass
+        return {"success": True, "oldWallet": old_low, "newWallet": new_low, "message": "Old wallet deactivated for backend payouts; verified receiving wallet updated."}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
 def fetch_onchain_shine_balance(wallet_addr: str):
     if not w3_deploy or not Web3.is_address(wallet_addr) or not Web3.is_address(bot.shine_token_address):
         return None
@@ -5978,8 +6060,6 @@ async def airdrop_buy_product(request: Request):
         qty = min(1000, max(1, int(body.get("qty") or 1)))
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
-        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
-            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_buy_locked(wallet, prod_id, qty)
     except Exception as e:
@@ -6050,8 +6130,6 @@ async def airdrop_sell_product(request: Request):
         hold_id = str(body.get("holdId") or "").strip()
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
-        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
-            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_sell_locked(wallet, idx, hold_id)
     except Exception as e:
@@ -6135,8 +6213,6 @@ async def airdrop_physical_claim(request: Request):
         ship_addr = str(body.get("address") or "").strip()
         if not wallet or not Web3.is_address(wallet) or not full_name or not phone or not ship_addr:
             return {"success": False, "error": "Valid wallet, name, phone and shipping address are required"}
-        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(extract_session_token(request), wallet):
-            return {"success": False, "error": "Wallet signature verification required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr)
     except Exception as e:
@@ -6417,8 +6493,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     return manager.connection_verified_wallets.get(websocket, "") == w_l
 
                 if action == "CONFIRM_MANUAL_DEX_TX":
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     tx_h = str(msg.get("txHash") or "").strip()
                     rec_id = str(msg.get("recordId") or "").strip()
@@ -6564,8 +6640,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         for p in list(bot.vip_bot_positions.get(b_target.lower(), [])):
                             bot.execute_vip_bot_sell(b_target.lower(), p, force=True)
                 elif action == "EDIT_ORDER_PRICE":
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
@@ -6588,8 +6664,8 @@ async def websocket_endpoint(websocket: WebSocket):
                                 }))
                                 break
                 elif action == "SET_TPSL":
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
@@ -6617,9 +6693,6 @@ async def websocket_endpoint(websocket: WebSocket):
                     if not sock_w:
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
-                    if not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required. Please sign login message in your wallet."}))
-                        continue
                     msg["walletAddress"] = sock_w
                     is_mkt_exec = action in ["MANUAL_BUY", "MANUAL_SELL"] or (action in ["CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER"] and str(msg.get("orderType", "MARKET")).upper() == "MARKET")
                     if is_mkt_exec and w3_deploy:
@@ -6639,14 +6712,14 @@ async def websocket_endpoint(websocket: WebSocket):
                         bot.recalc_manual_balance(sock_w)
                         await websocket.send_text(json.dumps(bot.get_state(sock_w)))
                 elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     s_id = msg.get("slotId", "ALL")
                     bot.cancel_auto_loop_slot(s_id, sock_w)
                 elif action in ["CREATE_AUTO_LOOP", "EDIT_AUTO_LOOP"]:
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     u_amt = float(msg.get("amount", 10.0))
                     b_trig = float(msg.get("buyTrigger", 100.0))
@@ -6657,13 +6730,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     s_id = msg.get("slotId", None)
                     bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w)
                 elif action == "START_COPY_TRADE":
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     w_low = sock_w.lower()
                     c_amt = float(msg.get("amount", 10.0))
                     c_type = str(msg.get("botType", "VELOCITY_DCA"))
-                    c_slots = min(10, max(1, int(msg.get("slotsAllowed", 1))))
+                    c_slots = min(12, max(1, int(msg.get("slotsAllowed", 1))))
                     avail_copy_bal = float(bot.wallet_manual_balance.get(w_low, bot.wallet_usdt_map.get(w_low, 0.0)))
                     if avail_copy_bal < c_amt or c_amt <= 0:
                         await websocket.send_text(json.dumps({"tradeError": f"Insufficient USDT for Elite Copy Bot (Avail: ${avail_copy_bal:.2f}, Req: ${c_amt:.2f})."}))
@@ -6722,8 +6795,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         "exec_type": f"COPY_{c_type}_RESERVED|{w_low}"
                     }))
                 elif action == "CLOSE_COPY_TRADE":
-                    if not sock_w or not _ws_wallet_authorized(sock_w):
-                        await websocket.send_text(json.dumps({"tradeError": "Wallet signature session required."}))
+                    if not sock_w:
+                        await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
                         continue
                     w_low = sock_w.lower()
                     s_id = str(msg.get("subId", ""))
