@@ -855,62 +855,54 @@ class UltraQuantSpotBot:
         return 8.0
     def get_bot_slot_allocation(self, capital=None):
         cap = float(capital if capital is not None else self.total_user_capital)
-        total_slots = min(24, max(1, int(cap // 8.0))) if cap >= 8.0 else 0
-        if cap >= 440.0:
-            total_slots = 48
-            trade_size = round(cap / 54.0, 2)
-        elif cap >= 288.0:
-            total_slots = 32
-            trade_size = round(cap / 36.0, 2)
-        elif cap > 216.0:
+        if cap < 8.0:
+            return {"total_slots": 0, "trade_size": 0.0, "counts": {b["id"]: 0 for b in self.bot_slot_specs}, "active_bots": []}
+        if cap >= 288.0:
             total_slots = 24
-            trade_size = round(cap / 27.0, 2)
+            trade_size = max(8.0, round(cap / 24.0, 2))
         else:
-            trade_size = 8.0 if total_slots > 0 else 0.0
+            total_slots = min(24, max(1, int(cap // 8.0)))
+            trade_size = 8.0
         active_bots = [b["id"] for b in self.bot_slot_specs if cap >= b["min_fund"]]
         counts = {b["id"]: 0 for b in self.bot_slot_specs}
         n = len(active_bots)
         if n == 1:
             counts["home"] = total_slots
         elif n == 2:
-            counts["home"] = (total_slots + 1) // 2
-            counts["micro"] = max(1, total_slots - counts["home"])
+            counts["home"] = max(1, (total_slots + 1) // 2)
+            counts["micro"] = max(1, (total_slots + 1) // 2)
         elif n == 3:
-            counts["home"] = 2
-            counts["micro"] = 2
-            counts["killer2"] = max(1, total_slots - 4)
+            counts["home"], counts["micro"], counts["killer2"] = 2, 2, 2
+            rem = max(0, total_slots - 6)
+            for idx in range(rem):
+                counts[active_bots[idx % 3]] += 1
         elif n == 4:
-            if total_slots == 10:
-                counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 3, 3, 2, 2
-            else:
-                counts["home"] = max(1, round(total_slots * 0.30))
-                counts["micro"] = max(1, round(total_slots * 0.30))
-                counts["killer2"] = max(1, round(total_slots * 0.20))
-                counts["killer3"] = max(1, total_slots - counts["home"] - counts["micro"] - counts["killer2"])
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 3, 3, 2, 2
+            rem = max(0, total_slots - 10)
+            for idx in range(rem):
+                counts[active_bots[idx % 4]] += 1
         elif n == 5:
-            if total_slots <= 15:
-                counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 4, 3, 3, 2
-                counts["hyper"] = max(1, total_slots - 12)
-            else:
-                counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 5, 4, 3, 3
-                counts["hyper"] = max(1, total_slots - 15)
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 4, 3, 3, 2
+            counts["hyper"] = max(1, min(3, total_slots - 12))
+            rem = max(0, total_slots - 12 - counts["hyper"])
+            for idx in range(rem):
+                counts[active_bots[idx % 5]] += 1
         elif n == 6:
-            if total_slots >= 24:
-                counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"] = 5, 5, 4, 4, 3, 3
-            else:
-                counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"] = 5, 4, 3, 3, 3
-                counts["singularity"] = max(1, total_slots - 18)
-        elif n > 6:
-            rem = max(total_slots, n)
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"] = 4, 4, 4, 3, 3
+            counts["singularity"] = max(1, total_slots - 18)
+        elif n == 7:
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"] = 4, 4, 4, 3, 3, 3, 3
+        elif n == 8:
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"] = 4, 4, 3, 3, 3, 3, 2, 2
+        elif n == 9:
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"] = 3, 3, 3, 3, 3, 3, 2, 2, 2
+        elif n == 10:
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"], counts["k10"] = 3, 3, 3, 3, 2, 2, 2, 2, 2, 2
+        elif n == 11:
+            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"], counts["k10"], counts["k11"] = 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2
+        else:
             for bid in active_bots:
-                counts[bid] = 1
-                rem -= 1
-            idx = 0
-            while rem > 0:
-                bid = active_bots[idx % n]
-                counts[bid] += 1
-                rem -= 1
-                idx += 1
+                counts[bid] = 2
         return {"total_slots": total_slots, "trade_size": trade_size, "counts": counts, "active_bots": active_bots}
     def get_tier_config(self, capital=None, bot_id="home"):
         cap = float(capital if capital is not None else self.total_user_capital)
@@ -924,9 +916,10 @@ class UltraQuantSpotBot:
             return
         fund = self.total_user_capital
         min_ord = self.get_min_order_size(fund)
+        req_size = max(min_ord, self.get_bot_slot_allocation(fund)["trade_size"])
         if self.usdt_balance < min_ord:
             return
-        if fund >= 8.0 and self.usdt_balance >= min_ord and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
+        if fund >= 8.0 and self.usdt_balance >= min(self.usdt_balance, req_size) and self.usdt_balance >= min_ord and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
             self.execute_buy(is_sub_trade=False)
         if fund >= 24.0 and self.usdt_balance >= min_ord and len(self.micro_positions) == 0:
             self.execute_micro_buy()
@@ -2501,15 +2494,25 @@ class UltraQuantSpotBot:
         reg_open = len([p for p in self.active_positions if not p.get("isMacro", False)])
         if reg_open >= max_allowed_slots:
             return
-
-        current_done = self.round_trades_done.get(cur_rnd, 0)
-        if current_done >= max_allowed_slots:
-            return
-
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, cfg["bot_fund"])
+        if reg_open > 0:
+            if 24.0 <= self.total_user_capital < 48.0 and (reg_open + len(self.micro_positions)) >= cfg["total_slots"]:
+                return
+            current_done = self.round_trades_done.get(cur_rnd, 0)
+            if current_done >= max_allowed_slots:
+                return
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if reg_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
+        allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, max(target_size, cfg["bot_fund"]))
         if not allowed:
-            return
+            if reg_open == 0:
+                self.home_round_spent[cur_rnd] = round(self.home_round_spent.get(cur_rnd, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
         invest_target = target_size
         fee = invest_target * self.taker_fee_pct
         owner_spread = max(0.0, fee - (invest_target * self.dex_actual_fee_pct))
@@ -3802,17 +3805,31 @@ class UltraQuantSpotBot:
         if self.total_user_capital < 24.0:
             return
         max_allowed_slots = cfg["slots"]
-
-        if len(self.micro_positions) >= max_allowed_slots or self.micro_round_trades_done.get(m_round, 0) >= max_allowed_slots:
+        m_open = len(self.micro_positions)
+        if m_open >= max_allowed_slots:
             return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
+        if m_open > 0:
+            reg_open = len([p for p in self.active_positions if not p.get("isMacro", False)])
+            if 24.0 <= self.total_user_capital < 48.0 and (reg_open + m_open) >= cfg["total_slots"]:
+                return
+            if self.micro_round_trades_done.get(m_round, 0) >= max_allowed_slots:
+                return
+        total_pool_budget = max(min_ord, cfg["bot_fund"])
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if m_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
         borrowed_donor = 0
         is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.micro_round_spent, self.micro_round_borrowed, m_round, target_size, total_pool_budget)
+        allowed, borrowed_donor = self.allocate_round_budget(self.micro_round_spent, self.micro_round_borrowed, m_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if m_open == 0:
+                self.micro_round_spent[m_round] = round(self.micro_round_spent.get(m_round, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
 
         invest_target = target_size
 
@@ -4011,17 +4028,27 @@ class UltraQuantSpotBot:
         if self.total_user_capital < 48.0:
             return
         max_allowed_slots = cfg["slots"]
-
-        if len(self.killer2_positions) >= max_allowed_slots or self.killer2_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+        k2_open = len(self.killer2_positions)
+        if k2_open >= max_allowed_slots:
             return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
+        if k2_open > 0 and self.killer2_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+            return
+        total_pool_budget = max(min_ord, cfg["bot_fund"])
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if k2_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
         borrowed_donor = 0
         is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.killer2_round_spent, self.killer2_round_borrowed, k_round, target_size, total_pool_budget)
+        allowed, borrowed_donor = self.allocate_round_budget(self.killer2_round_spent, self.killer2_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if k2_open == 0:
+                self.killer2_round_spent[k_round] = round(self.killer2_round_spent.get(k_round, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
 
         invest_target = target_size
 
@@ -4223,17 +4250,27 @@ class UltraQuantSpotBot:
         if self.total_user_capital < 80.0:
             return
         max_allowed_slots = cfg["slots"]
-
-        if len(self.killer3_positions) >= max_allowed_slots or self.killer3_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+        k3_open = len(self.killer3_positions)
+        if k3_open >= max_allowed_slots:
             return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
+        if k3_open > 0 and self.killer3_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+            return
+        total_pool_budget = max(min_ord, cfg["bot_fund"])
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if k3_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
         borrowed_donor = 0
         is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.killer3_round_spent, self.killer3_round_borrowed, k_round, target_size, total_pool_budget)
+        allowed, borrowed_donor = self.allocate_round_budget(self.killer3_round_spent, self.killer3_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if k3_open == 0:
+                self.killer3_round_spent[k_round] = round(self.killer3_round_spent.get(k_round, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
 
         invest_target = target_size
 
