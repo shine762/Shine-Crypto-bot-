@@ -2880,7 +2880,6 @@ class UltraQuantSpotBot:
         }
         self.trades_history.insert(0, t_record)
         self.trades_history = self.trades_history[:2000]
-        self.spot_trades_history.insert(0, t_record)
         self.spot_trades_history = self.spot_trades_history[:200]
         self.home_last_ref_price = self.live_price
         self.latest_signal = {
@@ -3743,8 +3742,7 @@ class UltraQuantSpotBot:
                     }
                     self.manual_trades_history.insert(0, t_rec)
                     self.manual_trades_history = self.manual_trades_history[:200]
-                    self.queue_manual_dex_prompt(w_low, "BUY", invest_amt, sol_qty, sym_p, "AUTO_LOOP", t_rec["orderId"], ord_sym)
-                    db_t_rec = dict(t_rec)
+                                        db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP|{w_low}"
                     asyncio.create_task(self.db_save_buy({
                         "id": ord["id"],
