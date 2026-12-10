@@ -850,7 +850,9 @@ class UltraQuantSpotBot:
         amt_in = float(amount_usdt or 0.0) if is_buy else float(sol_amount or 0.0)
         v_map = self.wallet_manual_vault_balances.get(w_low) or {}
         in_key = "USDT" if is_buy else sym
-        if amt_in > 0 and float(v_map.get(in_key, 0.0)) >= (amt_in * 0.99):
+        if amt_in > 0 and float(v_map.get(in_key, 0.0)) < (amt_in * 0.99):
+            v_map = self.fetch_vault_manual_balances_sync(w_low) or v_map
+        if amt_in > 0 and float(v_map.get(in_key, 0.0)) >= (amt_in * 0.98):
             try:
                 asyncio.create_task(self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, amt_in, str(record_id or "")))
                 return
@@ -911,6 +913,10 @@ class UltraQuantSpotBot:
                 in_dec = int(w3_deploy.eth.contract(address=token_in, abi=erc_abi).functions.decimals().call())
             except Exception:
                 in_dec = 18
+            try:
+                out_dec = int(w3_deploy.eth.contract(address=token_out, abi=erc_abi).functions.decimals().call())
+            except Exception:
+                out_dec = 18
             amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
             if amount_in_wei <= 0:
                 return {"status": "ZERO_AMOUNT", "txHash": ""}
@@ -922,6 +928,7 @@ class UltraQuantSpotBot:
             ]
             vc = w3_deploy.eth.contract(address=vault_cs, abi=vault_user_abi)
             user_bal_wei = int(vc.functions.userManualBalances(user_cs, token_in).call())
+            out_before_wei = int(vc.functions.userManualBalances(user_cs, token_out).call())
             if user_bal_wei < amount_in_wei:
                 return {"status": "INSUFFICIENT_MANUAL_VAULT", "txHash": ""}
             swap_in_wei = amount_in_wei - ((amount_in_wei * fee_bps) // 10000) if is_buy else amount_in_wei
@@ -987,7 +994,7 @@ class UltraQuantSpotBot:
             tx_hash = sent_hash.hex()
             if int(getattr(receipt, "status", 0)) == 1:
                 try:
-                    out_after_wei = int(v_view_c.functions.userManualBalances(user_cs, token_out).call())
+                    out_after_wei = int(vc.functions.userManualBalances(user_cs, token_out).call())
                 except Exception:
                     out_after_wei = out_before_wei
                 filled_out_human = max(0.0, float(out_after_wei - out_before_wei) / (10 ** out_dec))
@@ -1535,7 +1542,12 @@ class UltraQuantSpotBot:
                                             self.vip_bot_round_spent[k_id][r_idx] = round(self.vip_bot_round_spent[k_id].get(r_idx, 0.0) + pos_obj["invested"], 2)
                                 elif p_id.startswith("MAN_"):
                                     lbl_parts = str(pos_obj.get("label", "")).split("|")
-                                    w_owner = lbl_parts[-1].lower() if len(lbl_parts) > 1 and lbl_parts[-1].lower().startswith("0x") else ""
+                                    w_owner = next((x.lower() for x in lbl_parts if x.lower().startswith("0x")), "")
+                                    pos_sym = "SOL"
+                                    for x in lbl_parts:
+                                        if x.upper() in ("SOL", "BNB", "ETH", "BTC", "TRX", "SHINE", "USDT"):
+                                            pos_sym = x.upper()
+                                    pos_obj["symbol"] = pos_sym
                                     pos_obj["label"] = lbl_parts[0]
                                     pos_obj["wallet"] = w_owner
                                     lbl_str = lbl_parts[0].upper()
@@ -1563,13 +1575,15 @@ class UltraQuantSpotBot:
                                     lim_saved = float(lbl_meta[6]) if len(lbl_meta) > 6 else o_price
                                     is_act_saved = (lbl_meta[7] == "1") if len(lbl_meta) > 7 else False
                                     w_owner = lbl_meta[8].lower() if len(lbl_meta) > 8 and lbl_meta[8].lower().startswith("0x") else ""
+                                    o_sym = lbl_meta[9].upper() if len(lbl_meta) > 9 and lbl_meta[9] else "SOL"
                                     o_invested = float(p.get("invested", 0.0))
                                     o_sol = float(p.get("sol_amount", 0.0))
                                     if o_sol <= 0 and o_price > 0 and o_invested > 0:
-                                        o_sol = round(o_invested / o_price, 4)
+                                        o_sol = round(o_invested / o_price, 6)
                                     ord_obj = {
                                         "id": p_id,
                                         "orderId": p_id,
+                                        "symbol": o_sym,
                                         "wallet": w_owner,
                                         "orderType": o_type,
                                         "side": o_side,
@@ -1644,11 +1658,13 @@ class UltraQuantSpotBot:
                                     cur_peak = float(lbl_parts[7]) if len(lbl_parts) > 7 and float(lbl_parts[7]) > 0 else s_trig
                                     cur_low = 0.0
                                     w_owner = lbl_parts[8].lower() if len(lbl_parts) > 8 and lbl_parts[8].lower().startswith("0x") else ""
+                                    l_sym = lbl_parts[9].upper() if len(lbl_parts) > 9 and lbl_parts[9] else "SOL"
                                     sol_qty = float(p.get("sol_amount", 0.0))
                                     inv_amt = float(p.get("invested", 10.0))
                                     exec_p = float(p.get("entry_price", 0.0)) if sol_qty > 0 else 0.0
                                     loop_obj = {
                                         "id": p_id,
+                                        "symbol": l_sym,
                                         "wallet": w_owner,
                                         "usdtAmount": inv_amt,
                                         "buyTrigger": b_trig,
@@ -1748,7 +1764,7 @@ class UltraQuantSpotBot:
                                 side_raw = str(t.get("side") or "BUY").upper()
                                 p_val = float(t.get("profit", 0.0))
                                 s_qty_val = float(t.get("sol_amount") or 0.0)
-                                if "CANCEL" in e_type or e_type.startswith("OPEN_") or e_type in {"LOCKED_FOR_SELL", "PARTIAL_LOCK_UPD", "PARTIAL_REMAINDER", "TRAIL", "LOOP_REARMED", "LOOP_EDITED", "LIMIT_FILLED", "TRAILING_FILLED", "TRIGGER_FILLED", "OCO_FILLED", "COPY_SUB_CLOSED"}:
+                                if "CANCEL" in e_type or e_type.startswith("OPEN_") or e_type in {"LOCKED_FOR_SELL", "PARTIAL_LOCK_UPD", "PARTIAL_REMAINDER", "TRAIL", "LOOP_REARMED", "LOOP_EDITED", "LIMIT_FILLED", "TRAILING_FILLED", "TRIGGER_FILLED", "OCO_FILLED", "COPY_SUB_CLOSED", "ORDER_EDITED", "TPSL_UPDATED", "TRIGGER_TO_LIMIT"}:
                                     continue
                                 dedup_key = f"{ord_id}_{side_raw}_{t.get('created_at')}"
                                 if dedup_key in seen_trade_keys:
@@ -1859,7 +1875,7 @@ class UltraQuantSpotBot:
                             if summed_all != 0.0 or self.realized_pnl == 0.0:
                                 self.realized_pnl = summed_all
                             if self.win_trade_counter == 0 and self.realized_pnl > 0.0:
-                                bot_sells = [x for x in reversed(all_logs) if str(x.get("side", "")).upper() == "SELL" and not str(x.get("orderId", "")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_")) and float(x.get("profit", 0.0)) > 0.0]
+                                bot_sells = [x for x in reversed(all_logs) if str(x.get("side", "")).upper() == "SELL" and not str(x.get("orderId", "")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_", "AIR9_", "CHR10_")) and float(x.get("profit", 0.0)) > 0.0]
                                 for bs in bot_sells:
                                     self.win_trade_counter += 1
                                     fp = round(float(bs.get("profit", 0.0)) * 0.0625, 6)
@@ -2944,7 +2960,7 @@ class UltraQuantSpotBot:
         self.manual_trades_history = self.manual_trades_history[:200]
         self.recalc_manual_balance(w_low)
         db_pos = dict(manual_pos)
-        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
+        db_pos["label"] = f"{manual_pos['label']}|{sym}|{w_low}"
         db_tr = dict(t_record)
         db_tr["execType"] = f"{order_type}_BUY_FILLED|{w_low}"
         asyncio.create_task(self.db_save_buy(db_pos, db_tr))
@@ -3081,8 +3097,7 @@ class UltraQuantSpotBot:
                     target_positions.append(p)
                     break
         else:
-            sym_matches = [p for p in list(self.wallet_active_positions) if p.get("solAmount", 0) > 0 and str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym]
-            target_positions = sym_matches if sym_matches else [p for p in list(self.wallet_active_positions) if p.get("solAmount", 0) > 0 and str(p.get("wallet") or "").lower() == w_low]
+            target_positions = [p for p in list(self.wallet_active_positions) if p.get("solAmount", 0) > 0 and str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym]
 
         if len(target_positions) == 0:
             if onchain_verified and float(sell_amount_sol or 0.0) > 0:
@@ -3139,12 +3154,13 @@ class UltraQuantSpotBot:
                 if rem_sol > 0:
                     rem_pos = {
                         "id": "MAN_" + str(uuid.uuid4())[:6],
+                        "symbol": sym,
                         "wallet": w_low,
                         "round": 0,
                         "subTrade": 0,
                         "label": "WALLET REMAINING HOLDING",
                         "side": "BUY",
-                        "entryPrice": round(rem_inv / rem_sol, 2) if rem_sol > 0 else round(float(orig.get("entryPrice", self.live_price)), 2),
+                        "entryPrice": round(rem_inv / rem_sol, 6) if rem_sol > 0 else round(float(orig.get("entryPrice", sym_p)), 6),
                         "solAmount": rem_sol,
                         "invested": rem_inv,
                         "orderType": orig.get("orderType", "MARKET"),
@@ -3154,7 +3170,7 @@ class UltraQuantSpotBot:
                     }
                     self.wallet_active_positions.append(rem_pos)
                     db_rem = dict(rem_pos)
-                    db_rem["label"] = f"WALLET REMAINING HOLDING|{w_low}"
+                    db_rem["label"] = f"WALLET REMAINING HOLDING|{sym}|{w_low}"
                     asyncio.create_task(self.db_save_buy(db_rem, {
                         "order_id": rem_pos["id"] + "_REM",
                         "side": "BUY",
@@ -3168,20 +3184,21 @@ class UltraQuantSpotBot:
             else:
                 self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
         elif sold_sol >= total_sol:
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() != w_low]
+            self.wallet_active_positions = [p for p in self.wallet_active_positions if not (str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym)]
         else:
-            rem_sol = round(total_sol - sold_sol, 4)
+            rem_sol = round(total_sol - sold_sol, 6)
             rem_inv = round(total_invested - cost_basis, 2)
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() != w_low]
+            self.wallet_active_positions = [p for p in self.wallet_active_positions if not (str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym)]
             if rem_sol > 0:
                 rem_pos = {
                     "id": "MAN_" + str(uuid.uuid4())[:6],
+                    "symbol": sym,
                     "wallet": w_low,
                     "round": 0,
                     "subTrade": 0,
                     "label": "WALLET REMAINING HOLDING",
                     "side": "BUY",
-                    "entryPrice": round(rem_inv / rem_sol, 2) if rem_sol > 0 else round(self.live_price, 2),
+                    "entryPrice": round(rem_inv / rem_sol, 6) if rem_sol > 0 else round(eff_exit_price, 6),
                     "solAmount": rem_sol,
                     "invested": rem_inv,
                     "orderType": "MARKET",
@@ -3191,7 +3208,7 @@ class UltraQuantSpotBot:
                 }
                 self.wallet_active_positions.append(rem_pos)
                 db_rem = dict(rem_pos)
-                db_rem["label"] = f"WALLET REMAINING HOLDING|{w_low}"
+                db_rem["label"] = f"WALLET REMAINING HOLDING|{sym}|{w_low}"
                 asyncio.create_task(self.db_save_buy(db_rem, {
                     "order_id": rem_pos["id"],
                     "side": "BUY",
@@ -3208,9 +3225,10 @@ class UltraQuantSpotBot:
 
         t_record = {
             "orderId": "MAN_S_" + (str(pos_id) if pos_id else str(uuid.uuid4())[:6]),
+            "symbol": sym,
             "wallet": w_low,
             "side": "SELL",
-            "price": round(eff_exit_price, 4),
+            "price": round(eff_exit_price, 6),
             "solAmount": round(sold_sol, 4),
             "fee": round(fee, 4),
             "profit": round(user_net_profit, 4),
@@ -3414,8 +3432,8 @@ class UltraQuantSpotBot:
             return None
 
         initial_cur_p = round(sym_price, 6)
-        trig_target_p = round(float(ord_data.get("stopPrice", 0.0)), 2)
-        raw_limit_p = round(float(ord_data.get("limitPrice", price)), 2)
+        trig_target_p = round(float(ord_data.get("stopPrice", 0.0)), 6)
+        raw_limit_p = round(float(ord_data.get("limitPrice", price)), 6)
         if o_type in ["TRAILING_STOP", "TRAILING"] and price <= 0:
             price = initial_cur_p
         elif o_type == "TRIGGER" and price <= 0 and trig_target_p > 0:
@@ -3423,7 +3441,7 @@ class UltraQuantSpotBot:
             raw_limit_p = 0.0
         elif o_type in ["TP_SL", "TP/SL", "OCO"] and price <= 0:
             price = raw_limit_p if raw_limit_p > 0 else trig_target_p
-        exact_order_price = round(price, 2)
+        exact_order_price = round(price, 6)
 
         if side == "BUY":
             avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
@@ -3507,7 +3525,7 @@ class UltraQuantSpotBot:
 
         self.wallet_open_orders.insert(0, order_obj)
         self.recalc_manual_balance(w_low)
-        lbl_meta = f"ORD|{o_type}|{side}|{cb_pct}|{init_act_p}|{trig_target_p}|{exec_limit_p}|{1 if is_act_init else 0}|{w_low}"
+        lbl_meta = f"ORD|{o_type}|{side}|{cb_pct}|{init_act_p}|{trig_target_p}|{exec_limit_p}|{1 if is_act_init else 0}|{w_low}|{sym}"
         pos_ord_record = {
             "id": o_id,
             "round": 0,
@@ -3532,8 +3550,9 @@ class UltraQuantSpotBot:
         await self.db_sync_state()
         await manager.broadcast("")
 
-    def create_auto_loop_order(self, usdt_amt, buy_trigger, buy_cb, sell_trigger, sell_cb, auto_repeat=True, slot_id=None, wallet_addr=""):
+    def create_auto_loop_order(self, usdt_amt, buy_trigger, buy_cb, sell_trigger, sell_cb, auto_repeat=True, slot_id=None, wallet_addr="", symbol="SOL"):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
+        sym = str(symbol or "SOL").upper().strip()
         if not w_low or usdt_amt <= 0 or buy_trigger <= 0 or sell_trigger <= 0:
             return
 
@@ -3547,7 +3566,7 @@ class UltraQuantSpotBot:
                     loop["autoRepeat"] = bool(auto_repeat)
                     loop["status"] = f"UPDATED (BUY ${round(float(buy_trigger), 2)} / SELL ${round(float(sell_trigger), 2)})"
                     rep_flag = "1" if loop["autoRepeat"] else "0"
-                    upd_label = f"ATL|{buy_cb}|{sell_cb}|{rep_flag}|{loop.get('stage', 'WAITING_BUY_TRIGGER')}|{buy_trigger}|{sell_trigger}|{loop.get('peakTracked', 0.0)}|{w_low}"
+                    upd_label = f"ATL|{buy_cb}|{sell_cb}|{rep_flag}|{loop.get('stage', 'WAITING_BUY_TRIGGER')}|{buy_trigger}|{sell_trigger}|{loop.get('peakTracked', 0.0)}|{w_low}|{sym}"
                     asyncio.create_task(self.db_save_buy({
                         "id": loop["id"],
                         "round": 0,
@@ -3581,9 +3600,10 @@ class UltraQuantSpotBot:
         usdt_amt = round(min(avail_bal, usdt_amt), 2)
         loop_id = str(slot_id) if slot_id else ("ATL_" + str(uuid.uuid4())[:6])
         rep_val = "1" if auto_repeat else "0"
-        lbl_meta = f"ATL|{buy_cb}|{sell_cb}|{rep_val}|WAITING_BUY_TRIGGER|{buy_trigger}|{sell_trigger}|0.0|{w_low}"
+        lbl_meta = f"ATL|{buy_cb}|{sell_cb}|{rep_val}|WAITING_BUY_TRIGGER|{buy_trigger}|{sell_trigger}|0.0|{w_low}|{sym}"
         new_loop = {
             "id": loop_id,
+            "symbol": sym,
             "wallet": w_low,
             "usdtAmount": float(usdt_amt),
             "buyTrigger": float(buy_trigger),
@@ -3674,43 +3694,48 @@ class UltraQuantSpotBot:
                     asyncio.create_task(self.db_save_sell_individual(target_id, db_t_rec))
 
     def run_auto_trailing_loop_tick(self):
-        if not self.auto_loops or self.live_price <= 0:
+        if not self.auto_loops:
             return
 
         for ord in list(self.auto_loops):
             w_low = str(ord.get("wallet") or "").lower()
+            ord_sym = str(ord.get("symbol") or "SOL").upper().strip()
+            sym_p = self.get_symbol_price(ord_sym) or self.live_price
+            if sym_p <= 0:
+                continue
             stg = ord.get("stage", "WAITING_BUY_TRIGGER")
 
             if stg == "WAITING_BUY_TRIGGER":
-                if self.live_price <= ord["buyTrigger"]:
+                if sym_p <= ord["buyTrigger"]:
                     ord["stage"] = "TRAILING_BUY"
-                    ord["lowestTracked"] = self.live_price
-                    ord["status"] = f"TRAILING DIP (LOW: ${round(self.live_price, 2)})"
+                    ord["lowestTracked"] = sym_p
+                    ord["status"] = f"TRAILING DIP (LOW: ${round(sym_p, 6)})"
                     asyncio.create_task(manager.broadcast(""))
 
             elif stg == "TRAILING_BUY":
-                if "lowestTracked" not in ord or ord["lowestTracked"] <= 0 or self.live_price < ord["lowestTracked"]:
-                    ord["lowestTracked"] = self.live_price
+                if "lowestTracked" not in ord or ord["lowestTracked"] <= 0 or sym_p < ord["lowestTracked"]:
+                    ord["lowestTracked"] = sym_p
                 cb_pct = float(ord.get("buyCallbackPct", 0.01))
                 cb_target = ord["lowestTracked"] * (1.0 + (cb_pct / 100.0))
-                if self.live_price >= cb_target:
+                if sym_p >= cb_target:
                     invest_amt = float(ord["usdtAmount"])
                     fee = invest_amt * self.taker_fee_pct
                     self.credit_owner_fee(fee)
-                    sol_qty = (invest_amt - fee) / self.live_price
+                    sol_qty = (invest_amt - fee) / sym_p
                     ord["solBought"] = sol_qty
-                    ord["buyExecutedPrice"] = self.live_price
+                    ord["buyExecutedPrice"] = sym_p
                     ord["stage"] = "WAITING_SELL_TRIGGER"
                     ord["peakTracked"] = float(ord["sellTrigger"])
-                    ord["status"] = f"BOUGHT @ ${round(self.live_price, 2)} - TARGET ${round(ord['sellTrigger'], 2)}"
+                    ord["status"] = f"BOUGHT @ ${round(sym_p, 6)} - TARGET ${round(ord['sellTrigger'], 6)}"
                     rep_flag = "1" if ord.get("autoRepeat", True) else "0"
-                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_SELL_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}"
+                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_SELL_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}|{ord_sym}"
                     t_rec = {
                         "orderId": ord["id"] + "_B",
+                        "symbol": ord_sym,
                         "wallet": w_low,
                         "side": "AUTO_LOOP_BUY",
-                        "price": round(self.live_price, 2),
-                        "solAmount": round(sol_qty, 4),
+                        "price": round(sym_p, 6),
+                        "solAmount": round(sol_qty, 6),
                         "fee": round(fee, 4),
                         "profit": 0.0,
                         "execType": "AUTO_TRAILING_LOOP",
@@ -3718,7 +3743,7 @@ class UltraQuantSpotBot:
                     }
                     self.manual_trades_history.insert(0, t_rec)
                     self.manual_trades_history = self.manual_trades_history[:200]
-                    self.queue_manual_dex_prompt(w_low, "BUY", invest_amt, sol_qty, self.live_price, "AUTO_LOOP", t_rec["orderId"])
+                    self.queue_manual_dex_prompt(w_low, "BUY", invest_amt, sol_qty, sym_p, "AUTO_LOOP", t_rec["orderId"], ord_sym)
                     db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP|{w_low}"
                     asyncio.create_task(self.db_save_buy({
@@ -3736,12 +3761,12 @@ class UltraQuantSpotBot:
                     asyncio.create_task(manager.broadcast(""))
 
             elif stg == "WAITING_SELL_TRIGGER":
-                if self.live_price >= ord["sellTrigger"]:
+                if sym_p >= ord["sellTrigger"]:
                     ord["stage"] = "TRAILING_SELL"
-                    ord["peakTracked"] = self.live_price
-                    ord["status"] = f"TRAILING PROFIT (HIGH: ${round(self.live_price, 2)})"
+                    ord["peakTracked"] = sym_p
+                    ord["status"] = f"TRAILING PROFIT (HIGH: ${round(sym_p, 6)})"
                     rep_flag = "1" if ord.get("autoRepeat", True) else "0"
-                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|TRAILING_SELL|{ord['buyTrigger']}|{ord['sellTrigger']}|{self.live_price}|{w_low}"
+                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|TRAILING_SELL|{ord['buyTrigger']}|{ord['sellTrigger']}|{sym_p}|{w_low}|{ord_sym}"
                     asyncio.create_task(self.db_save_buy({
                         "id": ord["id"],
                         "round": 0,
@@ -3756,17 +3781,17 @@ class UltraQuantSpotBot:
                     asyncio.create_task(manager.broadcast(""))
 
             elif stg == "TRAILING_SELL":
-                if self.live_price > ord.get("peakTracked", self.live_price):
-                    ord["peakTracked"] = self.live_price
+                if sym_p > ord.get("peakTracked", sym_p):
+                    ord["peakTracked"] = sym_p
 
                 s_cb_pct = float(ord.get("sellCallbackPct", 0.01))
                 pullback_trigger = ord["peakTracked"] * (1.0 - (s_cb_pct / 100.0))
 
-                if self.live_price <= pullback_trigger:
+                if sym_p <= pullback_trigger:
                     sold_sol = float(ord["solBought"])
                     if sold_sol <= 0:
                         continue
-                    gross = sold_sol * self.live_price
+                    gross = sold_sol * sym_p
                     fee = gross * self.taker_fee_pct
                     self.credit_owner_fee(fee)
                     net_ret = gross - fee
@@ -3777,10 +3802,11 @@ class UltraQuantSpotBot:
 
                     t_rec = {
                         "orderId": ord["id"] + "_S",
+                        "symbol": ord_sym,
                         "wallet": w_low,
                         "side": "SELL",
-                        "price": round(self.live_price, 2),
-                        "solAmount": round(sold_sol, 4),
+                        "price": round(sym_p, 6),
+                        "solAmount": round(sold_sol, 6),
                         "fee": round(fee, 4),
                         "profit": profit,
                         "realizedPnl": profit,
@@ -3789,7 +3815,7 @@ class UltraQuantSpotBot:
                     }
                     self.manual_trades_history.insert(0, t_rec)
                     self.manual_trades_history = self.manual_trades_history[:200]
-                    self.queue_manual_dex_prompt(w_low, "SELL", round(net_ret, 2), sold_sol, self.live_price, "AUTO_LOOP", t_rec["orderId"])
+                    self.queue_manual_dex_prompt(w_low, "SELL", round(net_ret, 2), sold_sol, sym_p, "AUTO_LOOP", t_rec["orderId"], ord_sym)
                     db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP_EXIT|{w_low}"
                     if not ord.get("autoRepeat", True):
@@ -3813,7 +3839,7 @@ class UltraQuantSpotBot:
                             self.auto_loops.append(ord)
                             self.recalc_manual_balance(w_low)
                             rep_flag = "1"
-                            upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_BUY_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}"
+                            upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_BUY_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}|{ord_sym}"
                             asyncio.create_task(self.db_save_buy({
                                 "id": ord["id"],
                                 "round": 0,
@@ -5637,8 +5663,8 @@ class UltraQuantSpotBot:
             side_str = str(side).upper()
 
             ord_sym = str(ord.get("symbol") or "SOL").upper().strip()
-            cur_p = round(self.get_symbol_price(ord_sym) or self.live_price, 4)
-            lim_p = round(fixed_price, 4)
+            cur_p = round(self.get_symbol_price(ord_sym) or self.live_price, 6)
+            lim_p = round(fixed_price, 6)
             if norm_type == "LIMIT":
                 if side_str == "BUY" and cur_p > 0 and lim_p > 0 and cur_p <= lim_p:
                     if ord in self.wallet_open_orders:
@@ -5651,6 +5677,7 @@ class UltraQuantSpotBot:
                     pos_id = "MAN_" + str(uuid.uuid4())[:6]
                     manual_pos = {
                         "id": pos_id,
+                        "symbol": ord_sym,
                         "wallet": w_low,
                         "round": 0,
                         "subTrade": 0,
@@ -5668,6 +5695,7 @@ class UltraQuantSpotBot:
                     self.recalc_manual_balance(w_low)
                     t_record = {
                         "orderId": str(ord.get("id")),
+                        "symbol": ord_sym,
                         "wallet": w_low,
                         "side": "BUY",
                         "price": lim_p,
@@ -5684,7 +5712,7 @@ class UltraQuantSpotBot:
                     self.manual_trades_history = self.manual_trades_history[:200]
                     self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, lim_p, "LIMIT", pos_id, ord_sym)
                     db_pos = dict(manual_pos)
-                    db_pos["label"] = f"{manual_pos['label']}|{w_low}"
+                    db_pos["label"] = f"{manual_pos['label']}|{ord_sym}|{w_low}"
                     db_tr = dict(t_record)
                     db_tr["execType"] = f"LIMIT_BUY_FILLED|{w_low}"
                     asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": lim_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "LIMIT_FILLED"}))
@@ -5738,7 +5766,7 @@ class UltraQuantSpotBot:
                         if cur_p > current_peak:
                             ord["peakTracked"] = cur_p
                             current_peak = cur_p
-                        floor_trigger = round(current_peak * (1.0 - (cb / 100.0)), 2)
+                        floor_trigger = round(current_peak * (1.0 - (cb / 100.0)), 6)
                         if cur_p <= floor_trigger:
                             if ord in self.wallet_open_orders:
                                 self.wallet_open_orders.remove(ord)
@@ -5774,7 +5802,7 @@ class UltraQuantSpotBot:
                             asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
                             asyncio.create_task(manager.broadcast(""))
                 elif side_str == "BUY":
-                    if cur_p <= 1.0:
+                    if cur_p <= 0.0:
                         continue
                     if not ord.get("isActivated", False):
                         if act_p <= 0 or cur_p <= act_p:
@@ -5785,7 +5813,7 @@ class UltraQuantSpotBot:
                         if cur_p < current_low:
                             ord["lowestTracked"] = cur_p
                             current_low = cur_p
-                        ceil_trigger = round(current_low * (1.0 + (cb / 100.0)), 2)
+                        ceil_trigger = round(current_low * (1.0 + (cb / 100.0)), 6)
                         if cur_p >= ceil_trigger:
                             if ord in self.wallet_open_orders:
                                 self.wallet_open_orders.remove(ord)
@@ -5793,10 +5821,11 @@ class UltraQuantSpotBot:
                             fee = round(exact_invest * self.taker_fee_pct, 4)
                             self.credit_owner_fee(fee)
                             net_invest = exact_invest - fee
-                            sol_bought = round(net_invest / cur_p, 4)
+                            sol_bought = round(net_invest / cur_p, 6)
                             pos_id = "MAN_" + str(uuid.uuid4())[:6]
                             manual_pos = {
                                 "id": pos_id,
+                                "symbol": ord_sym,
                                 "wallet": w_low,
                                 "round": 0,
                                 "subTrade": 0,
@@ -5830,31 +5859,31 @@ class UltraQuantSpotBot:
                             self.manual_trades_history = self.manual_trades_history[:200]
                             self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, cur_p, "TRAILING_STOP", pos_id, ord_sym)
                             db_pos = dict(manual_pos)
-                            db_pos["label"] = f"{manual_pos['label']}|{w_low}"
+                            db_pos["label"] = f"{manual_pos['label']}|{ord_sym}|{w_low}"
                             db_tr = dict(t_record)
                             db_tr["execType"] = f"TRAILING_BUY_FILLED|{w_low}"
                             asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": cur_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRAILING_FILLED"}))
                             asyncio.create_task(self.db_save_buy(db_pos, db_tr))
                             asyncio.create_task(manager.broadcast(""))
             elif norm_type == "TRIGGER":
-                trig_p = round(float(ord.get("stopPrice", 0.0) or ord.get("price", 0.0)), 2)
+                trig_p = round(float(ord.get("stopPrice", 0.0) or ord.get("price", 0.0)), 6)
                 t_dir = ord.get("triggerDirection", "BELOW" if trig_p <= float(ord.get("activationPrice", cur_p)) else "ABOVE")
                 should_exec = False
-                if cur_p > 1.0 and trig_p > 1.0:
+                if cur_p > 0.0 and trig_p > 0.0:
                     if t_dir == "BELOW" and cur_p <= trig_p:
                         should_exec = True
                     elif t_dir == "ABOVE" and cur_p >= trig_p:
                         should_exec = True
 
                 if should_exec:
-                    req_lim = round(float(ord.get("limitPrice", 0.0)), 2)
+                    req_lim = round(float(ord.get("limitPrice", 0.0)), 6)
                     need_limit_wait = (req_lim > 0 and ((side_str == "BUY" and cur_p > req_lim) or (side_str == "SELL" and cur_p < req_lim)))
                     if need_limit_wait:
                         ord["orderType"] = "LIMIT"
                         ord["price"] = req_lim
                         ord["entryPrice"] = req_lim
                         ord["statusText"] = f"LIMIT {side_str} @ ${req_lim}"
-                        lbl_lim = f"ORD|LIMIT|{side_str}|{ord.get('callbackPct', 1.0)}|{ord.get('activationPrice', cur_p)}|{ord.get('stopPrice', 0.0)}|{req_lim}|{1 if ord.get('isActivated') else 0}|{w_low}"
+                        lbl_lim = f"ORD|LIMIT|{side_str}|{ord.get('callbackPct', 1.0)}|{ord.get('activationPrice', cur_p)}|{ord.get('stopPrice', 0.0)}|{req_lim}|{1 if ord.get('isActivated') else 0}|{w_low}|{ord_sym}"
                         asyncio.create_task(self.db_save_buy({
                             "id": str(ord.get("id")),
                             "round": 0,
@@ -5920,6 +5949,7 @@ class UltraQuantSpotBot:
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
                         manual_pos = {
                             "id": pos_id,
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "round": 0,
                             "subTrade": 0,
@@ -5953,16 +5983,16 @@ class UltraQuantSpotBot:
                         self.manual_trades_history = self.manual_trades_history[:200]
                         self.queue_manual_dex_prompt(w_low, "BUY", exact_invest, sol_bought, exec_fill_p, "TRIGGER", pos_id, ord_sym)
                         db_pos = dict(manual_pos)
-                        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
+                        db_pos["label"] = f"{manual_pos['label']}|{ord_sym}|{w_low}"
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"TRIGGER_BUY_FILLED|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": exec_fill_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRIGGER_FILLED"}))
                         asyncio.create_task(self.db_save_buy(db_pos, db_tr))
                     asyncio.create_task(manager.broadcast(""))
             elif norm_type in ["TP_SL", "TP/SL", "OCO"]:
-                p1 = round(float(ord.get("limitPrice", 0.0)), 2)
-                p2 = round(float(ord.get("stopPrice", 0.0)), 2)
-                init_p = round(float(ord.get("activationPrice", cur_p)), 2)
+                p1 = round(float(ord.get("limitPrice", 0.0)), 6)
+                p2 = round(float(ord.get("stopPrice", 0.0)), 6)
+                init_p = round(float(ord.get("activationPrice", cur_p)), 6)
                 should_exec = False
                 exec_label = "OCO_FILLED"
                 fill_target_p = cur_p
@@ -6039,6 +6069,7 @@ class UltraQuantSpotBot:
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
                         manual_pos = {
                             "id": pos_id,
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "round": 0,
                             "subTrade": 0,
@@ -6802,6 +6833,28 @@ async def confirm_principal_claim(request: Request):
                 claimed_usd = float(v_c.functions.claimedTradingProfit(Web3.to_checksum_address(wallet_raw)).call()) / 1e18
             except Exception:
                 claimed_usd = 0.0
+        prev_claim_preview = await get_principal_claim_preview(wallet_raw)
+        open_close_sol = float(prev_claim_preview.get("openSolToClose") or 0.0) if isinstance(prev_claim_preview, dict) else 0.0
+        if open_close_sol > 0.001 and bot.live_price > 0:
+            rem_to_close = open_close_sol
+            for pos_grp in [bot.active_positions, bot.hyper_positions, bot.micro_positions, bot.killer2_positions, bot.killer3_positions, bot.singularity_positions] + list(bot.vip_bot_positions.values()):
+                for p_item in list(pos_grp):
+                    if rem_to_close <= 0:
+                        break
+                    p_sol = float(p_item.get("solAmount") or 0.0)
+                    p_inv = float(p_item.get("invested") or 0.0)
+                    if p_sol <= 0:
+                        continue
+                    if p_sol <= rem_to_close:
+                        pos_grp.remove(p_item)
+                        rem_to_close -= p_sol
+                    else:
+                        ratio_left = (p_sol - rem_to_close) / p_sol
+                        p_item["solAmount"] = round(p_sol * ratio_left, 4)
+                        p_item["invested"] = round(p_inv * ratio_left, 2)
+                        rem_to_close = 0.0
+            asyncio.create_task(bot.dispatch_dex_swap(False, open_close_sol, 0.0))
+            bot.sync_portfolio_totals()
         prev_base = float((bot.user_claim_epochs.get(w_low) or {}).get("baseUserEarned") or 0.0)
         ep_obj = {"epochIso": datetime.now(timezone.utc).isoformat()[:19], "baseUserEarned": round(max(prev_base, claimed_usd), 6)}
         bot.user_claim_epochs[w_low] = ep_obj
@@ -6903,7 +6956,7 @@ async def create_claim_voucher(request: Request):
         ep_iso = str(ep_info.get("epochIso") or "")[:19]
         ep_base_earned = float(ep_info.get("baseUserEarned") or 0.0)
         eff_user_start = max(user_join_iso, ep_iso) if ep_iso else user_join_iso
-        ledger_src = bot.full_profit_ledger if len(bot.full_profit_ledger) >= len(bot.trades_history) else bot.trades_history
+        ledger_src = bot.full_profit_ledger if bot.full_profit_ledger else bot.trades_history
         user_post_join_pnl = 0.0
         team_post_join_pnl = 0.0
         for tr in ledger_src:
@@ -7208,7 +7261,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
-                    new_p = round(float(msg.get("newPrice", 0.0)), 2)
+                    new_p = round(float(msg.get("newPrice", 0.0)), 6)
                     if o_id and new_p > 0:
                         for o in bot.wallet_open_orders:
                             if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
@@ -7216,7 +7269,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 o["entryPrice"] = new_p
                                 o["limitPrice"] = new_p
                                 o["statusText"] = f"{o.get('orderType', 'LIMIT')} {o.get('side', 'BUY')} @ ${new_p}"
-                                lbl_meta = f"ORD|{o.get('orderType','LIMIT')}|{o.get('side','BUY')}|{o.get('callbackPct',1.0)}|{o.get('activationPrice',new_p)}|{o.get('stopPrice',0.0)}|{new_p}|{1 if o.get('isActivated') else 0}|{w_low}"
+                                lbl_meta = f"ORD|{o.get('orderType','LIMIT')}|{o.get('side','BUY')}|{o.get('callbackPct',1.0)}|{o.get('activationPrice',new_p)}|{o.get('stopPrice',0.0)}|{new_p}|{1 if o.get('isActivated') else 0}|{w_low}|{o.get('symbol','SOL')}"
                                 asyncio.create_task(bot.db_save_buy({
                                     "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
                                     "entryPrice": new_p, "solAmount": float(o.get("solAmount", 0.0)),
@@ -7232,17 +7285,17 @@ async def websocket_endpoint(websocket: WebSocket):
                         continue
                     w_low = sock_w.lower()
                     o_id = str(msg.get("orderId") or "")
-                    tp_p = round(float(msg.get("tp", 0.0)), 2)
-                    sl_p = round(float(msg.get("sl", 0.0)), 2)
+                    tp_p = round(float(msg.get("tp", 0.0)), 6)
+                    sl_p = round(float(msg.get("sl", 0.0)), 6)
                     if o_id and (tp_p > 0 or sl_p > 0):
                         for o in bot.wallet_open_orders:
                             if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
                                 o["orderType"] = "OCO"
                                 o["limitPrice"] = tp_p
                                 o["stopPrice"] = sl_p
-                                o["activationPrice"] = round(bot.live_price, 2)
+                                o["activationPrice"] = round(bot.get_symbol_price(o.get("symbol", "SOL")) or bot.live_price, 6)
                                 o["statusText"] = f"OCO TP ${tp_p} / SL ${sl_p}"
-                                lbl_meta = f"ORD|OCO|{o.get('side','SELL')}|{o.get('callbackPct',1.0)}|{o['activationPrice']}|{sl_p}|{tp_p}|1|{w_low}"
+                                lbl_meta = f"ORD|OCO|{o.get('side','SELL')}|{o.get('callbackPct',1.0)}|{o['activationPrice']}|{sl_p}|{tp_p}|1|{w_low}|{o.get('symbol','SOL')}"
                                 asyncio.create_task(bot.db_save_buy({
                                     "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
                                     "entryPrice": float(o.get("entryPrice", bot.live_price)), "solAmount": float(o.get("solAmount", 0.0)),
@@ -7312,7 +7365,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     s_cb = float(msg.get("sellCallback", 0.01))
                     a_rep = bool(msg.get("autoRepeat", True))
                     s_id = msg.get("slotId", None)
-                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w)
+                    s_sym = str(msg.get("symbol") or "SOL").upper().strip()
+                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w, s_sym)
                 elif action == "START_COPY_TRADE":
                     if not sock_w or not _ws_wallet_authorized(sock_w):
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
