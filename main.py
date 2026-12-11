@@ -209,8 +209,8 @@ class UltraQuantSpotBot:
         self.last_dex_error = ""
         self.pending_dex_prompts = []
         self.wallet_payout_overrides = {}
-        self.is_render_primary = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
-        self.is_standby_backup = (not self.is_render_primary)
+        self.is_render_primary = True
+        self.is_standby_backup = False
         self.render_miss_count = 0
         self.home_last_ref_price = 0.0
         self.grid_top = 250.0
@@ -841,6 +841,24 @@ class UltraQuantSpotBot:
         except Exception as exc:
             return {"verified": False, "error": f"On-chain verification failed: {str(exc)[:140]}"}
 
+    async def execute_vault_order_swap(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, trigger_price: float, order_type: str, record_id: str = "", amount_usdt: float = 0.0, sol_amount: float = 0.0):
+        w_low = str(wallet_addr or "").lower().strip()
+        if not w_low or float(amount_in_human or 0.0) <= 0:
+            return
+        sym = str(symbol or "SOL").upper().strip()
+        v_map = await asyncio.to_thread(self.fetch_vault_manual_balances_sync, w_low)
+        in_key = "USDT" if is_buy else sym
+        avail_v = float((v_map or {}).get(in_key, 0.0))
+        req_amt = float(amount_in_human)
+        if avail_v > 0.0 and req_amt > avail_v and req_amt <= (avail_v * 1.03):
+            req_amt = avail_v
+        if avail_v >= (req_amt * 0.98):
+            res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, req_amt, str(record_id or ""))
+            if res and res.get("status") == "CONFIRMED":
+                return res
+        self.queue_manual_dex_prompt(w_low, "BUY" if is_buy else "SELL", amount_usdt if is_buy else 0.0, sol_amount if not is_buy else 0.0, trigger_price, order_type, record_id, sym)
+        return None
+
     def queue_manual_dex_prompt(self, wallet_addr: str, side: str, amount_usdt: float, sol_amount: float, trigger_price: float, order_type: str, record_id: str, symbol: str = "SOL"):
         w_low = str(wallet_addr or "").lower().strip()
         if not w_low:
@@ -850,8 +868,6 @@ class UltraQuantSpotBot:
         amt_in = float(amount_usdt or 0.0) if is_buy else float(sol_amount or 0.0)
         v_map = self.wallet_manual_vault_balances.get(w_low) or {}
         in_key = "USDT" if is_buy else sym
-        if amt_in > 0 and float(v_map.get(in_key, 0.0)) < (amt_in * 0.99):
-            v_map = self.fetch_vault_manual_balances_sync(w_low) or v_map
         if amt_in > 0 and float(v_map.get(in_key, 0.0)) >= (amt_in * 0.98):
             try:
                 asyncio.create_task(self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, amt_in, str(record_id or "")))
@@ -1147,7 +1163,7 @@ class UltraQuantSpotBot:
             counts["home"] = total_slots
         elif n == 2:
             counts["home"] = max(1, (total_slots + 1) // 2)
-            counts["micro"] = max(1, (total_slots + 1) // 2)
+            counts["micro"] = max(1, total_slots - counts["home"])
         elif n == 3:
             counts["home"], counts["micro"], counts["killer2"] = 2, 2, 2
             rem = max(0, total_slots - 6)
@@ -1766,7 +1782,7 @@ class UltraQuantSpotBot:
                                 s_qty_val = float(t.get("sol_amount") or 0.0)
                                 if "CANCEL" in e_type or e_type.startswith("OPEN_") or e_type in {"LOCKED_FOR_SELL", "PARTIAL_LOCK_UPD", "PARTIAL_REMAINDER", "TRAIL", "LOOP_REARMED", "LOOP_EDITED", "LIMIT_FILLED", "TRAILING_FILLED", "TRIGGER_FILLED", "OCO_FILLED", "COPY_SUB_CLOSED", "ORDER_EDITED", "TPSL_UPDATED", "TRIGGER_TO_LIMIT"}:
                                     continue
-                                dedup_key = f"{ord_id}_{side_raw}_{t.get('created_at')}"
+                                dedup_key = f"{ord_id}_{side_raw}" if ord_id else f"{side_raw}_{t.get('created_at')}"
                                 if dedup_key in seen_trade_keys:
                                     continue
                                 seen_trade_keys.add(dedup_key)
@@ -2880,6 +2896,7 @@ class UltraQuantSpotBot:
         }
         self.trades_history.insert(0, t_record)
         self.trades_history = self.trades_history[:2000]
+        self.spot_trades_history.insert(0, t_record)
         self.spot_trades_history = self.spot_trades_history[:200]
         self.home_last_ref_price = self.live_price
         self.latest_signal = {
@@ -3020,6 +3037,8 @@ class UltraQuantSpotBot:
                     db_t_buy["execType"] = f"COPY_{bot_type}_DIP_BUY|{sub_w}"
                     asyncio.create_task(self.db_save_buy(c_pos_record, db_t_buy))
                     asyncio.create_task(self.db_sync_state())
+                    if sub_w:
+                        asyncio.create_task(self.execute_vault_order_swap(sub_w, "SOL", True, slot_size, buy_price, "COPY_BUY", pos_id, slot_size, sol_qty))
 
     def distribute_copy_profit(self, bot_type, profit_pct, exit_price):
         if not hasattr(self, "copy_subscribers") or not self.copy_subscribers or exit_price <= 0:
@@ -3079,6 +3098,8 @@ class UltraQuantSpotBot:
                     asyncio.create_task(self.db_save_sell_individual(pos_to_close.get("posId"), db_t_rec))
                 else:
                     asyncio.create_task(self.db_save_engine_trade(db_t_rec))
+                if sub_w and sol_amt > 0:
+                    asyncio.create_task(self.execute_vault_order_swap(sub_w, "SOL", False, sol_amt, exit_price, "COPY_SELL", t_rec["orderId"], gross, sol_amt))
                 asyncio.create_task(self.db_sync_state())
 
     def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False, symbol="SOL"):
@@ -3742,7 +3763,7 @@ class UltraQuantSpotBot:
                     }
                     self.manual_trades_history.insert(0, t_rec)
                     self.manual_trades_history = self.manual_trades_history[:200]
-                                        db_t_rec = dict(t_rec)
+                    db_t_rec = dict(t_rec)
                     db_t_rec["execType"] = f"AUTO_TRAILING_LOOP|{w_low}"
                     asyncio.create_task(self.db_save_buy({
                         "id": ord["id"],
@@ -3755,6 +3776,8 @@ class UltraQuantSpotBot:
                         "isMacro": False,
                         "targetPrice": float(ord["sellTrigger"])
                     }, db_t_rec))
+                    if w_low and invest_amt > 0:
+                        asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, True, invest_amt, sym_p, "AUTO_LOOP_BUY", t_rec["orderId"], invest_amt, sol_qty))
                     asyncio.create_task(self.db_sync_state())
                     asyncio.create_task(manager.broadcast(""))
 
@@ -3819,6 +3842,8 @@ class UltraQuantSpotBot:
                         asyncio.create_task(self.db_save_sell_individual(ord["id"], db_t_rec))
                     else:
                         asyncio.create_task(self.db_save_engine_trade(db_t_rec))
+                    if w_low and sold_sol > 0:
+                        asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, sym_p, "AUTO_LOOP_SELL", t_rec["orderId"], gross, sold_sol))
 
                     if ord.get("autoRepeat", True):
                         self.auto_loops.remove(ord)
@@ -4356,7 +4381,8 @@ class UltraQuantSpotBot:
             self.micro_tb_active = False
             self.micro_tb_stage = "IDLE"
             self.micro_tb_lowest = 0.0
-            self.execute_micro_buy()
+            if not self.whale_dump_alert:
+                self.execute_micro_buy()
             return
         ref_p = min(float(p["entryPrice"]) for p in self.micro_positions)
         self.micro_last_ref_price = ref_p
@@ -4578,7 +4604,8 @@ class UltraQuantSpotBot:
             self.killer2_tb_active = False
             self.killer2_tb_stage = "IDLE"
             self.killer2_tb_lowest = 0.0
-            self.execute_killer2_buy()
+            if not self.whale_dump_alert:
+                self.execute_killer2_buy()
             return
         ref_p = min(float(p["entryPrice"]) for p in self.killer2_positions)
         self.killer2_last_ref_price = ref_p
@@ -4800,7 +4827,8 @@ class UltraQuantSpotBot:
             self.killer3_tb_active = False
             self.killer3_tb_stage = "IDLE"
             self.killer3_tb_lowest = 0.0
-            self.execute_killer3_buy()
+            if not self.whale_dump_alert:
+                self.execute_killer3_buy()
             return
         ref_p = min(float(p["entryPrice"]) for p in self.killer3_positions)
         self.killer3_last_ref_price = ref_p
@@ -5713,6 +5741,8 @@ class UltraQuantSpotBot:
                     db_tr["execType"] = f"LIMIT_BUY_FILLED|{w_low}"
                     asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": lim_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "LIMIT_FILLED"}))
                     asyncio.create_task(self.db_save_buy(db_pos, db_tr))
+                    if w_low and exact_invest > 0:
+                        asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, True, exact_invest, lim_p, "LIMIT_BUY", pos_id, exact_invest, sol_bought))
                     asyncio.create_task(self.db_sync_state())
                     asyncio.create_task(manager.broadcast(""))
                 elif side_str == "SELL" and cur_p > 0 and lim_p > 0 and cur_p >= lim_p:
@@ -5747,6 +5777,8 @@ class UltraQuantSpotBot:
                     db_tr = dict(t_record)
                     db_tr["execType"] = f"LIMIT_SELL_FILLED|{w_low}"
                     asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
+                    if w_low and sold_sol > 0:
+                        asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, lim_p, "LIMIT_SELL", str(ord.get("id")), gross_val, sold_sol))
                     asyncio.create_task(manager.broadcast(""))
             elif norm_type in ["TRAILING_STOP", "TRAILING"]:
                 cb = float(ord.get("callbackPct", 1.0))
@@ -5794,6 +5826,8 @@ class UltraQuantSpotBot:
                             db_tr = dict(t_record)
                             db_tr["execType"] = f"TRAILING_SELL_FILLED|{w_low}"
                             asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
+                            if w_low and sold_sol > 0:
+                                asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, cur_p, "TRAILING_SELL", str(ord.get("id")), gross_val, sold_sol))
                             asyncio.create_task(manager.broadcast(""))
                 elif side_str == "BUY":
                     if cur_p <= 0.0:
@@ -5857,6 +5891,8 @@ class UltraQuantSpotBot:
                             db_tr["execType"] = f"TRAILING_BUY_FILLED|{w_low}"
                             asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": cur_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRAILING_FILLED"}))
                             asyncio.create_task(self.db_save_buy(db_pos, db_tr))
+                            if w_low and exact_invest > 0:
+                                asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, True, exact_invest, cur_p, "TRAILING_BUY", pos_id, exact_invest, sol_bought))
                             asyncio.create_task(manager.broadcast(""))
             elif norm_type == "TRIGGER":
                 trig_p = round(float(ord.get("stopPrice", 0.0) or ord.get("price", 0.0)), 6)
@@ -5932,6 +5968,8 @@ class UltraQuantSpotBot:
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"TRIGGER_SELL_FILLED|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
+                        if w_low and sold_sol > 0:
+                            asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, exec_fill_p, "TRIGGER_SELL", str(ord.get("id")), gross_val, sold_sol))
                     else:
                         exact_invest = round(float(ord.get("invested", amt)), 2)
                         fee = round(exact_invest * self.taker_fee_pct, 4)
@@ -5979,6 +6017,8 @@ class UltraQuantSpotBot:
                         db_tr["execType"] = f"TRIGGER_BUY_FILLED|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": exec_fill_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRIGGER_FILLED"}))
                         asyncio.create_task(self.db_save_buy(db_pos, db_tr))
+                        if w_low and exact_invest > 0:
+                            asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, True, exact_invest, exec_fill_p, "TRIGGER_BUY", pos_id, exact_invest, sol_bought))
                     asyncio.create_task(manager.broadcast(""))
             elif norm_type in ["TP_SL", "TP/SL", "OCO"]:
                 p1 = round(float(ord.get("limitPrice", 0.0)), 6)
@@ -6033,6 +6073,8 @@ class UltraQuantSpotBot:
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
+                        if w_low and sold_sol > 0:
+                            asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, cur_p, "OCO_SELL", str(ord.get("id")), gross_val, sold_sol))
                         asyncio.create_task(manager.broadcast(""))
                 elif side_str == "BUY":
                     targets = [x for x in [p1, p2] if x > 0]
@@ -6097,6 +6139,8 @@ class UltraQuantSpotBot:
                         db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": fill_target_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "OCO_FILLED"}))
                         asyncio.create_task(self.db_save_buy(db_pos, db_tr))
+                        if w_low and exact_invest > 0:
+                            asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, True, exact_invest, fill_target_p, "OCO_BUY", pos_id, exact_invest, sol_bought))
                         asyncio.create_task(self.db_sync_state())
                         asyncio.create_task(manager.broadcast(""))
 
@@ -6112,7 +6156,7 @@ class UltraQuantSpotBot:
         if len(regular_positions) == 0:
             self.tb_active = False
             self.tb_stage = "IDLE"
-            if self.total_user_capital >= 8.0 and self.usdt_balance >= min_ord:
+            if self.total_user_capital >= 8.0 and self.usdt_balance >= min_ord and not self.whale_dump_alert:
                 self.execute_buy(is_sub_trade=False, escalate_round=False)
             return
         last_entry = min(float(p["entryPrice"]) for p in regular_positions)
@@ -7011,11 +7055,41 @@ async def create_claim_voucher(request: Request):
             "totalEarnedWei": str(total_earned_wei),
             "totalTeamEarnedWei": str(total_team_wei),
             "totalGlobalDivWei": str(total_global_div_wei),
+            "verifiedEarned": verified_earned,
+            "verifiedTeam": verified_team_earned,
+            "verifiedGlobalDiv": verified_global_div,
             "deadline": deadline,
             "signature": sig_hex
         }
     except Exception as e:
         return {"error": str(e)}
+
+@app.post("/api/trading/confirm-claim")
+async def confirm_claim_sync(request: Request):
+    try:
+        body = await request.json()
+        wallet_raw = str(body.get("wallet") or "").strip()
+        if not Web3.is_address(wallet_raw) or not w3_deploy:
+            return {"success": False}
+        user_cs = Web3.to_checksum_address(wallet_raw)
+        vault_cs = Web3.to_checksum_address(bot.shine_vault_address)
+        v_abi = [
+            {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "claimedTradingProfit", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+            {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "claimedTeamProfit", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+            {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "depositedGlobalDivFromUser", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
+        ]
+        def _read_onchain():
+            vc = w3_deploy.eth.contract(address=vault_cs, abi=v_abi)
+            c_tr = float(vc.functions.claimedTradingProfit(user_cs).call()) / (10**18)
+            c_tm = float(vc.functions.claimedTeamProfit(user_cs).call()) / (10**18)
+            c_gl = float(vc.functions.depositedGlobalDivFromUser(user_cs).call()) / (10**18)
+            return c_tr, c_tm, c_gl
+        c_tr, c_tm, c_gl = await asyncio.to_thread(_read_onchain)
+        await bot.db_sync_state(force=True)
+        await manager.broadcast("")
+        return {"success": True, "claimedTrading": round(c_tr, 6), "claimedTeam": round(c_tm, 6), "claimedGlobal": round(c_gl, 6)}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -7538,69 +7612,56 @@ async def cleanup_all_bots_24h_history():
 
 async def self_keep_alive_ping():
     await asyncio.sleep(5)
-    render_status_url = "https://shine-crypto-bot.onrender.com/status"
-    fastapi_status_url = "https://shine-crypto-bot.fastapicloud.dev/status"
-    timeout = aiohttp.ClientTimeout(total=8)
+    render_health_url = "https://shine-crypto-bot.onrender.com/health"
+    timeout = aiohttp.ClientTimeout(total=10)
     while True:
-        if not bot.is_render_primary:
+        bot.is_standby_backup = False
+        try:
             try:
-                async with aiohttp.ClientSession(timeout=timeout) as chk_s:
-                    async with chk_s.get(render_status_url) as r_chk:
-                        if r_chk.status == 200:
-                            bot.render_miss_count = 0
-                            bot.is_standby_backup = True
-                        else:
-                            bot.render_miss_count += 1
-            except Exception:
-                bot.render_miss_count += 1
-            if bot.render_miss_count >= 2 and bot.is_standby_backup:
-                await bot.load_from_database()
-                bot.is_standby_backup = False
-        if not getattr(bot, "is_standby_backup", False):
-            try:
-                try:
-                    owner_bal_loop = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
-                    new_owner_cap_loop = bot.compute_capped_owner_capital(owner_bal_loop)
-                    if new_owner_cap_loop > 0.0 or bot.owner_real_capital <= 0.0:
-                        bot.owner_real_capital = new_owner_cap_loop
-                except Exception:
-                    pass
-                if w3_deploy:
-                    for w_conn in list(set(manager.connection_wallets.values())):
-                        if Web3.is_address(w_conn):
-                            bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
-                            bot.recalc_manual_balance(w_conn)
-                    if bot.connected_wallet_address:
-                        bal_now = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.connected_wallet_address)
-                        bot.wallet_onchain_usdt = bal_now
-                        bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
-                        bot.recalc_manual_balance()
-                async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
-                    real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                    if real_slots_cap is not None:
-                        target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2)
-                    elif bot.owner_real_capital > 0.0:
-                        target_total_cap = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
-                    else:
-                        target_total_cap = None
-                    if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
-                        bot.total_user_capital = target_total_cap
-                        bot.recalc_bot_usdt_balance()
-                        await bot.db_sync_state()
-                        bot.check_and_trigger_fund_tiers()
+                owner_bal_loop = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.root_owner_address)
+                new_owner_cap_loop = bot.compute_capped_owner_capital(owner_bal_loop)
+                if new_owner_cap_loop > 0.0:
+                    bot.owner_real_capital = new_owner_cap_loop
             except Exception:
                 pass
+            if w3_deploy:
+                for w_conn in list(set(manager.connection_wallets.values())):
+                    if Web3.is_address(w_conn):
+                        bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
+                        bot.recalc_manual_balance(w_conn)
+                if bot.connected_wallet_address:
+                    bal_now = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.connected_wallet_address)
+                    bot.wallet_onchain_usdt = bal_now
+                    bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
+                    bot.recalc_manual_balance()
+            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
+                real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
+                if real_slots_cap is not None:
+                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2)
+                elif bot.owner_real_capital > 0.0:
+                    target_total_cap = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
+                else:
+                    target_total_cap = None
+                if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
+                    bot.total_user_capital = target_total_cap
+                    bot.recalc_bot_usdt_balance()
+                    await bot.db_sync_state()
+                    bot.check_and_trigger_fund_tiers()
+        except Exception:
+            pass
+        try:
             if getattr(bot, "db_loaded", False):
                 await bot.db_sync_state(force=True)
             await bot.db_save_commodity_state()
-            self_url = render_status_url if bot.is_render_primary else fastapi_status_url
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(self_url) as resp:
-                        pass
-            except Exception:
-                pass
-        await asyncio.sleep(60)
+        except Exception:
+            pass
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(render_health_url) as resp:
+                    pass
+        except Exception:
+            pass
+        await asyncio.sleep(45)
 
 @app.get("/api/admin/reset-fresh-contract")
 async def reset_fresh_contract_state(request: Request, key: str = ""):
