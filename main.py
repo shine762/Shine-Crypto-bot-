@@ -169,6 +169,7 @@ class UltraQuantSpotBot:
         self.http_session = None
         self.last_db_sync_ts = 0.0
         self.taker_fee_pct = 0.001
+        self.manual_fee_pct = 0.0025
         self.dex_actual_fee_pct = 0.0006
         self.owner_fee_pool = 0.0
         self.owner_shine_fee_pool = 0.0
@@ -524,9 +525,7 @@ class UltraQuantSpotBot:
             calc_bal = max(0.0, round(vault_usdt - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
         else:
             base_usdt = float(self.wallet_usdt_map.get(target_w, 0.0))
-            w_pnl = float(self.wallet_manual_pnl.get(target_w, 0.0))
-            w_pos_inv = sum(float(p.get("invested", 0.0)) for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() == target_w)
-            calc_bal = max(0.0, round(base_usdt + w_pnl - w_pos_inv - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
+            calc_bal = max(0.0, round(base_usdt - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
         self.wallet_manual_balance[target_w] = calc_bal
         if target_w == str(self.connected_wallet_address or "").lower().strip():
             self.manual_test_balance = calc_bal
@@ -846,16 +845,9 @@ class UltraQuantSpotBot:
         if not w_low or float(amount_in_human or 0.0) <= 0:
             return
         sym = str(symbol or "SOL").upper().strip()
-        v_map = await asyncio.to_thread(self.fetch_vault_manual_balances_sync, w_low)
-        in_key = "USDT" if is_buy else sym
-        avail_v = float((v_map or {}).get(in_key, 0.0))
-        req_amt = float(amount_in_human)
-        if avail_v > 0.0 and req_amt > avail_v and req_amt <= (avail_v * 1.03):
-            req_amt = avail_v
-        if avail_v >= (req_amt * 0.98):
-            res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, req_amt, str(record_id or ""))
-            if res and res.get("status") == "CONFIRMED":
-                return res
+        res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, float(amount_in_human), str(record_id or ""))
+        if res and res.get("status") == "CONFIRMED":
+            return res
         self.queue_manual_dex_prompt(w_low, "BUY" if is_buy else "SELL", amount_usdt if is_buy else 0.0, sol_amount if not is_buy else 0.0, trigger_price, order_type, record_id, sym)
         return None
 
@@ -924,15 +916,17 @@ class UltraQuantSpotBot:
                 return {"status": "INVALID_TOKEN", "txHash": ""}
             token_in = Web3.to_checksum_address(self.bsc_usdt_address if is_buy else tok_addr)
             token_out = Web3.to_checksum_address(tok_addr if is_buy else self.bsc_usdt_address)
-            erc_abi = [{"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"}]
-            try:
-                in_dec = int(w3_deploy.eth.contract(address=token_in, abi=erc_abi).functions.decimals().call())
-            except Exception:
-                in_dec = 18
-            try:
-                out_dec = int(w3_deploy.eth.contract(address=token_out, abi=erc_abi).functions.decimals().call())
-            except Exception:
-                out_dec = 18
+            erc_abi = [
+                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "o", "type": "address"}, {"internalType": "address", "name": "s", "type": "address"}], "name": "allowance", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
+            ]
+            c_in = w3_deploy.eth.contract(address=token_in, abi=erc_abi)
+            c_out = w3_deploy.eth.contract(address=token_out, abi=erc_abi)
+            try: in_dec = int(c_in.functions.decimals().call())
+            except Exception: in_dec = 18
+            try: out_dec = int(c_out.functions.decimals().call())
+            except Exception: out_dec = 18
             amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
             if amount_in_wei <= 0:
                 return {"status": "ZERO_AMOUNT", "txHash": ""}
@@ -940,13 +934,24 @@ class UltraQuantSpotBot:
                 {"inputs": [{"internalType": "address", "name": "", "type": "address"}, {"internalType": "address", "name": "", "type": "address"}], "name": "userManualBalances", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint24", "name": "_fee", "type": "uint24"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserManualSwapV3Single", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "bytes", "name": "_path", "type": "bytes"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserManualSwapV3Multi", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
-                {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "address[]", "name": "_path", "type": "address[]"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserManualSwapV2", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
+                {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "address[]", "name": "_path", "type": "address[]"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserManualSwapV2", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint24", "name": "_fee", "type": "uint24"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserWalletSwapV3Single", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "bytes", "name": "_path", "type": "bytes"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserWalletSwapV3Multi", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "address[]", "name": "_path", "type": "address[]"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserWalletSwapV2", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
             ]
             vc = w3_deploy.eth.contract(address=vault_cs, abi=vault_user_abi)
-            user_bal_wei = int(vc.functions.userManualBalances(user_cs, token_in).call())
-            out_before_wei = int(vc.functions.userManualBalances(user_cs, token_out).call())
-            if user_bal_wei < amount_in_wei:
-                return {"status": "INSUFFICIENT_MANUAL_VAULT", "txHash": ""}
+            wallet_bal_wei = int(c_in.functions.balanceOf(user_cs).call())
+            wallet_allow_wei = int(c_in.functions.allowance(user_cs, vault_cs).call())
+            vault_bal_wei = int(vc.functions.userManualBalances(user_cs, token_in).call())
+            use_wallet_direct = False
+            if wallet_bal_wei >= int(amount_in_wei * 0.97) and wallet_allow_wei >= int(amount_in_wei * 0.97):
+                if wallet_bal_wei < amount_in_wei: amount_in_wei = wallet_bal_wei
+                use_wallet_direct = True
+            elif vault_bal_wei >= int(amount_in_wei * 0.97):
+                if vault_bal_wei < amount_in_wei: amount_in_wei = vault_bal_wei
+            else:
+                return {"status": "NEEDS_APPROVAL" if wallet_bal_wei >= int(amount_in_wei * 0.97) else "INSUFFICIENT_WALLET_BALANCE", "txHash": ""}
+            out_before_wei = int(c_out.functions.balanceOf(user_cs).call()) if use_wallet_direct else int(vc.functions.userManualBalances(user_cs, token_out).call())
             swap_in_wei = amount_in_wei - ((amount_in_wei * fee_bps) // 10000) if is_buy else amount_in_wei
             quoter_abi = [
                 {"inputs": [{"components": [{"internalType": "address", "name": "tokenIn", "type": "address"}, {"internalType": "address", "name": "tokenOut", "type": "address"}, {"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "uint24", "name": "fee", "type": "uint24"}, {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"}], "internalType": "struct IQuoterV2.QuoteExactInputSingleParams", "name": "params", "type": "tuple"}], "name": "quoteExactInputSingle", "outputs": [{"internalType": "uint256", "name": "amountOut", "type": "uint256"}, {"internalType": "uint160", "name": "sqrtPriceX96After", "type": "uint160"}, {"internalType": "uint32", "name": "initializedTicksCrossed", "type": "uint32"}, {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"}], "stateMutability": "nonpayable", "type": "function"},
@@ -957,20 +962,16 @@ class UltraQuantSpotBot:
             for ft in (100, 500, 2500):
                 try:
                     qr = quoter_c.functions.quoteExactInputSingle((token_in, token_out, swap_in_wei, ft, 0)).call()
-                    if int(qr[0]) > best_out:
-                        best_out, best_mode, best_fee = int(qr[0]), "V3_SINGLE", ft
-                except Exception:
-                    pass
+                    if int(qr[0]) > best_out: best_out, best_mode, best_fee = int(qr[0]), "V3_SINGLE", ft
+                except Exception: pass
             if best_out <= 0 and token_in.lower() != wbnb_cs.lower() and token_out.lower() != wbnb_cs.lower():
                 ib, mb, ob = bytes.fromhex(token_in[2:]), bytes.fromhex(wbnb_cs[2:]), bytes.fromhex(token_out[2:])
                 for f1, f2 in ((100, 500), (500, 100), (500, 500), (500, 2500), (2500, 500)):
                     try:
                         pk = ib + int(f1).to_bytes(3, "big") + mb + int(f2).to_bytes(3, "big") + ob
                         qr = quoter_c.functions.quoteExactInput(pk, swap_in_wei).call()
-                        if int(qr[0]) > best_out:
-                            best_out, best_mode, best_path = int(qr[0]), "V3_MULTI", pk
-                    except Exception:
-                        pass
+                        if int(qr[0]) > best_out: best_out, best_mode, best_path = int(qr[0]), "V3_MULTI", pk
+                    except Exception: pass
             v2_best_path = None
             if best_out <= 0:
                 v2_abi = [{"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}]
@@ -979,12 +980,9 @@ class UltraQuantSpotBot:
                 for vp in v2_paths:
                     try:
                         amts = v2_c.functions.getAmountsOut(swap_in_wei, vp).call()
-                        if int(amts[-1]) > best_out:
-                            best_out, best_mode, v2_best_path = int(amts[-1]), "V2", vp
-                    except Exception:
-                        pass
-            if best_out <= 0 or not best_mode:
-                return {"status": "NO_QUOTE", "txHash": ""}
+                        if int(amts[-1]) > best_out: best_out, best_mode, v2_best_path = int(amts[-1]), "V2", vp
+                    except Exception: pass
+            if best_out <= 0 or not best_mode: return {"status": "NO_QUOTE", "txHash": ""}
             min_out_wei = max(1, int(best_out * (10000 - self.dex_slippage_bps) // 10000))
             deadline = int(time.time()) + 180
             min_gwei = "0.1" if IS_MAINNET else "1"
@@ -993,14 +991,14 @@ class UltraQuantSpotBot:
                 nonce = max(rpc_nonce, tx_nonce_cursor.get(acct.address.lower(), rpc_nonce))
                 gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
                 if best_mode == "V3_SINGLE":
-                    fn = vc.functions.executeUserManualSwapV3Single(user_cs, router_cs, token_in, token_out, best_fee, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 380000
+                    fn = (vc.functions.executeUserWalletSwapV3Single if use_wallet_direct else vc.functions.executeUserManualSwapV3Single)(user_cs, router_cs, token_in, token_out, best_fee, amount_in_wei, min_out_wei, fee_bps, deadline)
+                    g_lim = 400000
                 elif best_mode == "V3_MULTI":
-                    fn = vc.functions.executeUserManualSwapV3Multi(user_cs, router_cs, token_in, token_out, best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 480000
+                    fn = (vc.functions.executeUserWalletSwapV3Multi if use_wallet_direct else vc.functions.executeUserManualSwapV3Multi)(user_cs, router_cs, token_in, token_out, best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
+                    g_lim = 500000
                 else:
-                    fn = vc.functions.executeUserManualSwapV2(user_cs, v2_router_cs, token_in, token_out, v2_best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 440000
+                    fn = (vc.functions.executeUserWalletSwapV2 if use_wallet_direct else vc.functions.executeUserManualSwapV2)(user_cs, v2_router_cs, token_in, token_out, v2_best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
+                    g_lim = 460000
                 tx = fn.build_transaction({"from": acct.address, "nonce": nonce, "gas": g_lim, "gasPrice": gas_price, "chainId": w3_deploy.eth.chain_id})
                 signed_tx = w3_deploy.eth.account.sign_transaction(tx, private_key=BOT_EXECUTOR_KEY)
                 raw_tx = getattr(signed_tx, "raw_transaction", getattr(signed_tx, "rawTransaction", None))
@@ -1009,10 +1007,8 @@ class UltraQuantSpotBot:
             receipt = w3_deploy.eth.wait_for_transaction_receipt(sent_hash, timeout=120)
             tx_hash = sent_hash.hex()
             if int(getattr(receipt, "status", 0)) == 1:
-                try:
-                    out_after_wei = int(vc.functions.userManualBalances(user_cs, token_out).call())
-                except Exception:
-                    out_after_wei = out_before_wei
+                try: out_after_wei = int(c_out.functions.balanceOf(user_cs).call()) if use_wallet_direct else int(vc.functions.userManualBalances(user_cs, token_out).call())
+                except Exception: out_after_wei = out_before_wei
                 filled_out_human = max(0.0, float(out_after_wei - out_before_wei) / (10 ** out_dec))
                 self.fetch_vault_manual_balances_sync(wallet_addr)
                 return {"status": "CONFIRMED", "txHash": tx_hash, "filledOut": round(filled_out_human, 8)}
@@ -1797,6 +1793,7 @@ class UltraQuantSpotBot:
                                     "profit": p_val,
                                     "realizedPnl": p_val,
                                     "round": int(t.get("round") or 1),
+                                    "symbol": (e_parts[2].upper() if len(e_parts) > 2 and e_parts[2] else "SOL"),
                                     "execType": e_type,
                                     "timestamp": t.get("created_at") or datetime.now(timezone.utc).isoformat()
                                 }
@@ -2933,7 +2930,7 @@ class UltraQuantSpotBot:
             amount_usdt = avail_bal
         if amount_usdt <= 0:
             return "Insufficient USDT balance on backend for this wallet." 
-        fee = amount_usdt * self.taker_fee_pct
+        fee = amount_usdt * getattr(self, "manual_fee_pct", 0.0025)
         self.credit_owner_fee(fee)
         net_invest = amount_usdt - fee
         sol_bought = float(filled_sol) if float(filled_sol or 0.0) > 0 else (net_invest / target_price)
@@ -2992,7 +2989,7 @@ class UltraQuantSpotBot:
                 positions = sub.get("activePositions", [])
                 max_slots = int(sub.get("slotsAllowed", 10))
                 if slot_size >= 10.0 and reserve >= slot_size and len(positions) < max_slots:
-                    fee = slot_size * self.taker_fee_pct
+                    fee = slot_size * getattr(self, "manual_fee_pct", 0.0025)
                     self.credit_owner_fee(fee)
                     sol_qty = (slot_size - fee) / buy_price
                     pos_id = "CPOS_" + str(uuid.uuid4())[:6]
@@ -3054,7 +3051,7 @@ class UltraQuantSpotBot:
                 invested = float(pos_to_close.get("invested", 10.0))
                 sol_amt = float(pos_to_close.get("solAmount", 0.0))
                 gross = sol_amt * exit_price
-                fee = gross * self.taker_fee_pct
+                fee = gross * getattr(self, "manual_fee_pct", 0.0025)
                 net_ret = gross - fee
                 raw_profit = net_ret - invested
                 owner_profit_cut = round(raw_profit * 0.10, 4) if raw_profit > 0 else 0.0
@@ -3123,7 +3120,7 @@ class UltraQuantSpotBot:
             if onchain_verified and float(sell_amount_sol or 0.0) > 0:
                 sold_sol = float(sell_amount_sol)
                 gross_value = sold_sol * eff_exit_price
-                fee = gross_value * self.taker_fee_pct
+                fee = gross_value * getattr(self, "manual_fee_pct", 0.0025)
                 self.credit_owner_fee(fee)
                 self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) - fee, 4)
                 self.recalc_manual_balance(w_low)
@@ -3160,7 +3157,7 @@ class UltraQuantSpotBot:
             return
 
         gross_value = sold_sol * eff_exit_price
-        fee = gross_value * self.taker_fee_pct
+        fee = gross_value * getattr(self, "manual_fee_pct", 0.0025)
         self.credit_owner_fee(fee)
         net_value = gross_value - fee
         user_net_profit = round(net_value - cost_basis, 4)
@@ -3297,6 +3294,7 @@ class UltraQuantSpotBot:
                                 "wallet": w_low,
                                 "round": 0,
                                 "subTrade": 0,
+                                "symbol": str(p.get("symbol") or "SOL").upper(),
                                 "label": "WALLET REVERTED HOLDING",
                                 "side": "BUY",
                                 "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
@@ -3309,7 +3307,8 @@ class UltraQuantSpotBot:
                             }
                             self.wallet_active_positions.append(revert_pos)
                             db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
+                            rev_sym = str(revert_pos.get("symbol") or "SOL").upper()
+                            db_rev["label"] = f"WALLET REVERTED HOLDING|{rev_sym}|{w_low}"
                             asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
                     self.wallet_open_orders.remove(p)
                     asyncio.create_task(self.db_save_sell_individual(o_id_cur, {"order_id": o_id_cur + "_CANCEL", "side": "CANCEL", "price": 0.0, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "CANCELLED"}))
@@ -3328,6 +3327,7 @@ class UltraQuantSpotBot:
                                 "wallet": w_low,
                                 "round": 0,
                                 "subTrade": 0,
+                                "symbol": str(p.get("symbol") or "SOL").upper(),
                                 "label": "WALLET REVERTED HOLDING",
                                 "side": "BUY",
                                 "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
@@ -3340,7 +3340,8 @@ class UltraQuantSpotBot:
                             }
                             self.wallet_active_positions.append(revert_pos)
                             db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
+                            rev_sym = str(revert_pos.get("symbol") or "SOL").upper()
+                            db_rev["label"] = f"WALLET REVERTED HOLDING|{rev_sym}|{w_low}"
                             asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
                     self.wallet_open_orders.remove(p)
                     self.recalc_manual_balance(w_low)
@@ -3357,7 +3358,7 @@ class UltraQuantSpotBot:
                         inv_amt = float(loop.get("usdtAmount", 0.0))
                         if sold_sol > 0:
                             gross = sold_sol * self.live_price
-                            fee = gross * self.taker_fee_pct
+                            fee = gross * getattr(self, "manual_fee_pct", 0.0025)
                             self.credit_owner_fee(fee)
                             net_ret = gross - fee
                             pnl = round(net_ret - inv_amt, 4)
@@ -3409,6 +3410,7 @@ class UltraQuantSpotBot:
                                 "wallet": w_low,
                                 "round": 0,
                                 "subTrade": 0,
+                                "symbol": str(p.get("symbol") or "SOL").upper(),
                                 "label": "WALLET REVERTED HOLDING",
                                 "side": "BUY",
                                 "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
@@ -3421,7 +3423,8 @@ class UltraQuantSpotBot:
                             }
                             self.wallet_active_positions.append(revert_pos)
                             db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
+                            rev_sym = str(revert_pos.get("symbol") or "SOL").upper()
+                            db_rev["label"] = f"WALLET REVERTED HOLDING|{rev_sym}|{w_low}"
                             asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
                     self.wallet_open_orders.remove(p)
                     self.recalc_manual_balance(w_low)
@@ -3688,7 +3691,7 @@ class UltraQuantSpotBot:
                     }))
                 else:
                     gross = sold_sol * self.live_price
-                    fee = gross * self.taker_fee_pct
+                    fee = gross * getattr(self, "manual_fee_pct", 0.0025)
                     self.credit_owner_fee(fee)
                     net_ret = gross - fee
                     pnl = round(net_ret - inv_amt, 4)
@@ -3739,7 +3742,7 @@ class UltraQuantSpotBot:
                 cb_target = ord["lowestTracked"] * (1.0 + (cb_pct / 100.0))
                 if sym_p >= cb_target:
                     invest_amt = float(ord["usdtAmount"])
-                    fee = invest_amt * self.taker_fee_pct
+                    fee = invest_amt * getattr(self, "manual_fee_pct", 0.0025)
                     self.credit_owner_fee(fee)
                     sol_qty = (invest_amt - fee) / sym_p
                     ord["solBought"] = sol_qty
@@ -3813,7 +3816,7 @@ class UltraQuantSpotBot:
                     if sold_sol <= 0:
                         continue
                     gross = sold_sol * sym_p
-                    fee = gross * self.taker_fee_pct
+                    fee = gross * getattr(self, "manual_fee_pct", 0.0025)
                     self.credit_owner_fee(fee)
                     net_ret = gross - fee
                     profit = round(net_ret - ord["usdtAmount"], 4)
@@ -5695,7 +5698,7 @@ class UltraQuantSpotBot:
                     if ord in self.wallet_open_orders:
                         self.wallet_open_orders.remove(ord)
                     exact_invest = round(float(ord.get("invested", amt)), 2)
-                    fee = round(exact_invest * self.taker_fee_pct, 4)
+                    fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                     self.credit_owner_fee(fee)
                     net_invest = exact_invest - fee
                     sol_bought = round(net_invest / lim_p, 4)
@@ -5751,7 +5754,7 @@ class UltraQuantSpotBot:
                     sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
                     cost_basis = round(float(ord.get("invested", 0.0)), 2)
                     gross_val = round(sold_sol * lim_p, 2)
-                    fee = round(gross_val * self.taker_fee_pct, 4)
+                    fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
                     self.credit_owner_fee(fee)
                     net_val = round(gross_val - fee, 2)
                     net_profit = round(net_val - cost_basis, 4)
@@ -5800,7 +5803,7 @@ class UltraQuantSpotBot:
                             sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
                             cost_basis = round(float(ord.get("invested", 0.0)), 2)
                             gross_val = round(sold_sol * cur_p, 2)
-                            fee = round(gross_val * self.taker_fee_pct, 4)
+                            fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
                             self.credit_owner_fee(fee)
                             net_val = round(gross_val - fee, 2)
                             net_profit = round(net_val - cost_basis, 4)
@@ -5846,7 +5849,7 @@ class UltraQuantSpotBot:
                             if ord in self.wallet_open_orders:
                                 self.wallet_open_orders.remove(ord)
                             exact_invest = round(float(ord.get("invested", amt)), 2)
-                            fee = round(exact_invest * self.taker_fee_pct, 4)
+                            fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                             self.credit_owner_fee(fee)
                             net_invest = exact_invest - fee
                             sol_bought = round(net_invest / cur_p, 6)
@@ -5942,7 +5945,7 @@ class UltraQuantSpotBot:
                         sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * exec_fill_p, 2)
-                        fee = round(gross_val * self.taker_fee_pct, 4)
+                        fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_val = round(gross_val - fee, 2)
                         net_profit = round(net_val - cost_basis, 4)
@@ -5972,7 +5975,7 @@ class UltraQuantSpotBot:
                             asyncio.create_task(self.execute_vault_order_swap(w_low, ord_sym, False, sold_sol, exec_fill_p, "TRIGGER_SELL", str(ord.get("id")), gross_val, sold_sol))
                     else:
                         exact_invest = round(float(ord.get("invested", amt)), 2)
-                        fee = round(exact_invest * self.taker_fee_pct, 4)
+                        fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
                         sol_bought = round(net_invest / exec_fill_p, 4)
@@ -6047,7 +6050,7 @@ class UltraQuantSpotBot:
                         sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * cur_p, 2)
-                        fee = round(gross_val * self.taker_fee_pct, 4)
+                        fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_val = round(gross_val - fee, 2)
                         net_profit = round(net_val - cost_basis, 4)
@@ -6094,7 +6097,7 @@ class UltraQuantSpotBot:
                         if ord in self.wallet_open_orders:
                             self.wallet_open_orders.remove(ord)
                         exact_invest = round(float(ord.get("invested", amt)), 2)
-                        fee = round(exact_invest * self.taker_fee_pct, 4)
+                        fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
                         sol_bought = round(net_invest / fill_target_p, 4)
@@ -6134,7 +6137,7 @@ class UltraQuantSpotBot:
                         self.manual_trades_history.insert(0, t_record)
                         self.manual_trades_history = self.manual_trades_history[:200]
                         db_pos = dict(manual_pos)
-                        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
+                        db_pos["label"] = f"{manual_pos['label']}|{ord_sym}|{w_low}"
                         db_tr = dict(t_record)
                         db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
                         asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": fill_target_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "OCO_FILLED"}))
@@ -6654,17 +6657,20 @@ async def airdrop_physical_claim(request: Request):
         wallet = str(body.get("wallet") or "").lower().strip()
         idx = int(body.get("index", -1))
         hold_id = str(body.get("holdId") or "").strip()
-        full_name = str(body.get("fullName") or "").strip()
+        full_name = str(body.get("fullName") or body.get("accountName") or "Shine Member").strip()
         phone = str(body.get("phone") or "").strip()
         ship_addr = str(body.get("address") or "").strip()
-        if not wallet or not Web3.is_address(wallet) or not full_name or not phone or not ship_addr:
-            return {"success": False, "error": "Valid wallet, name, phone and shipping address are required"}
+        prod_override = str(body.get("productName") or "").strip()
+        courier_mode = str(body.get("courier") or "TCS").strip()
+        claim_qty = max(1, int(body.get("quantity") or 1))
+        if not wallet or not Web3.is_address(wallet) or not phone or not ship_addr:
+            return {"success": False, "error": "Valid wallet, mobile no and shipping address are required"}
         async with get_airdrop_lock(wallet):
-            return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr)
+            return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr, prod_override, courier_mode, claim_qty)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
-async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr):
+async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr, prod_override="", courier_mode="TCS", claim_qty=1):
     try:
         user_data = await get_airdrop_data(wallet)
         holdings = list(user_data.get("holdings", []))
@@ -6682,17 +6688,25 @@ async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone,
         if item is None:
             return {"success": False, "error": "Holding not found"}
 
-        holdings.pop(target_idx)
+        use_qty = min(int(item.get("qty", 1)), max(1, int(claim_qty or 1)))
+        prod_label = prod_override or item.get("name", "Product")
+        if int(item.get("qty", 1)) > use_qty:
+            item["qty"] = int(item.get("qty", 1)) - use_qty
+            holdings[target_idx] = item
+        else:
+            holdings.pop(target_idx)
         user_data["holdings"] = holdings
         now_dt = datetime.now(timezone.utc)
         orders_hist = list(user_data.get("ordersHistory", []))
         orders_hist.insert(0, {
             "type": "CLAIM_PHYSICAL",
-            "name": item.get("name", "Product"),
+            "name": prod_label,
             "price": float(item.get("buyPrice", 0.0)),
             "fee": 0.0,
-            "total": float(item.get("buyPrice", 0.0)) * int(item.get("qty", 1)),
+            "total": float(item.get("buyPrice", 0.0)) * use_qty,
             "profit": 0.0,
+            "courier": courier_mode,
+            "status": "Request submitted, waiting for confirmation order",
             "time": now_dt.strftime("%H:%M:%S")
         })
         user_data["ordersHistory"] = orders_hist[:100]
@@ -6703,15 +6717,15 @@ async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone,
             await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
                 "id": claim_id,
                 "round": 0,
-                "sub_trade": int(item.get("qty", 1)),
-                "label": json.dumps({"wallet": wallet, "prod": item.get("name"), "name": full_name, "phone": phone, "address": ship_addr}),
+                "sub_trade": use_qty,
+                "label": json.dumps({"wallet": wallet, "prod": prod_label, "name": full_name, "phone": phone, "courier": courier_mode, "qty": use_qty, "address": ship_addr}),
                 "entry_price": float(item.get("buyPrice", 0.0)),
-                "sol_amount": float(item.get("qty", 1)),
-                "invested": float(item.get("buyPrice", 0.0)) * int(item.get("qty", 1)),
+                "sol_amount": float(use_qty),
+                "invested": float(item.get("buyPrice", 0.0)) * use_qty,
                 "is_macro": False,
                 "target_price": 0.0
             })
-        return {**user_data, "claimId": claim_id}
+        return {**user_data, "claimId": claim_id, "statusMessage": "Request submitted, waiting for confirmation order"}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -7377,7 +7391,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     if is_mkt_exec and w3_deploy:
                         tx_h = str(msg.get("txHash") or "").strip()
                         sym_m = str(msg.get("symbol") or "SOL").upper().strip()
-                        if not tx_h and bool(msg.get("useVault", False)):
+                        if not tx_h:
                             is_b = (action == "MANUAL_BUY" or str(msg.get("side", "BUY")).upper() == "BUY")
                             v_amt = float(msg.get("amount", 0.0))
                             if not is_b:
@@ -7396,9 +7410,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 msg["filledSol"] = float(v_res.get("filledOut"))
                             msg["txHash"] = v_res.get("txHash", "")
                             msg["onChainVerified"] = True
-                        elif not tx_h:
-                            await websocket.send_text(json.dumps({"tradeError": "Deposit to Manual Trading Vault or sign PancakeSwap transaction."}))
-                            continue
+                        
                         else:
                             ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
                             if not ver.get("verified"):
@@ -7508,7 +7520,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                 active_sol = sum(float(p.get("solAmount", 0.0)) for p in positions)
                                 active_invested = sum(float(p.get("invested", 0.0)) for p in positions)
                                 gross_sold = active_sol * bot.live_price
-                                fee = gross_sold * bot.taker_fee_pct
+                                fee = gross_sold * getattr(bot, "manual_fee_pct", 0.0025)
                                 net_sold = gross_sold - fee
                                 raw_pos_pnl = net_sold - active_invested if active_sol > 0 else 0.0
                                 owner_cut = round(raw_pos_pnl * 0.10, 4) if raw_pos_pnl > 0 else 0.0
