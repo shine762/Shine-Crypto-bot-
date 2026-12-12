@@ -198,8 +198,8 @@ class UltraQuantSpotBot:
         self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", DEFAULT_USDT_ADDR)
         self.bsc_wbnb_address = os.environ.get("BSC_WBNB_ADDRESS", DEFAULT_WBNB_ADDR)
         self.bsc_target_token = os.environ.get("BSC_TARGET_TOKEN", DEFAULT_TARGET_TOKEN)
-        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x17b7f022e4E881ea3d0847E980AEaaFa6b2cC04e")
-        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xBC40d31ba4F7a7e5536CD1E1705Ac015228EF02c")
+        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0xa72F3B7e9a66bC667Eb1Cc799F08eF8c83b7AB13")
+        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xE82aEfF60113C3a6D7fD8AF10d02886d549eEd61")
         self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x080205bE391Ad86a31F7cc1A947c3c438188ae71")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
@@ -7192,11 +7192,24 @@ async def websocket_endpoint(websocket: WebSocket):
                     tx_h = str(msg.get("txHash") or "").strip()
                     rec_id = str(msg.get("recordId") or "").strip()
                     prm_id = str(msg.get("promptId") or "").strip()
-                    ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
-                    if not ver.get("verified"):
-                        await websocket.send_text(json.dumps({"tradeError": ver.get("error", "On-chain DEX confirmation failed")}))
-                        continue
                     w_low = sock_w.lower()
+                    if tx_h == "ALLOWANCE_APPROVED":
+                        pend = next((d for d in bot.pending_dex_prompts if d.get("promptId") == prm_id and str(d.get("wallet") or "").lower() == w_low), None)
+                        if not pend:
+                            await websocket.send_text(json.dumps({"tradeError": "Pending order prompt expired."}))
+                            continue
+                        p_buy = str(pend.get("side") or "BUY").upper() == "BUY"
+                        p_amt = float(pend.get("amountUsdt") or 0.0) if p_buy else float(pend.get("solAmount") or 0.0)
+                        p_res = await bot.dispatch_user_manual_vault_swap(w_low, str(pend.get("symbol") or "SOL").upper(), p_buy, p_amt, rec_id)
+                        if not p_res or p_res.get("status") != "CONFIRMED":
+                            await websocket.send_text(json.dumps({"tradeError": (p_res or {}).get("error") or (p_res or {}).get("status") or "Vault swap execution failed"}))
+                            continue
+                        tx_h = str(p_res.get("txHash") or "")
+                    else:
+                        ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
+                        if not ver.get("verified"):
+                            await websocket.send_text(json.dumps({"tradeError": ver.get("error", "On-chain DEX confirmation failed")}))
+                            continue
                     bot.pending_dex_prompts = [d for d in bot.pending_dex_prompts if d.get("promptId") != prm_id]
                     for p in bot.wallet_active_positions:
                         if str(p.get("wallet") or "").lower() == w_low and (str(p.get("id")) == rec_id or not rec_id):
