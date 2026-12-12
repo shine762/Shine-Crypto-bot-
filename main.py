@@ -198,8 +198,10 @@ class UltraQuantSpotBot:
         self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", DEFAULT_USDT_ADDR)
         self.bsc_wbnb_address = os.environ.get("BSC_WBNB_ADDRESS", DEFAULT_WBNB_ADDR)
         self.bsc_target_token = os.environ.get("BSC_TARGET_TOKEN", DEFAULT_TARGET_TOKEN)
-        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0xa72F3B7e9a66bC667Eb1Cc799F08eF8c83b7AB13")
-        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xE82aEfF60113C3a6D7fD8AF10d02886d549eEd61")
+        _env_vault = os.environ.get("SHINE_VAULT_ADDRESS", "").strip()
+        _env_core = os.environ.get("SHINE_CORE_ADDRESS", "").strip()
+        self.shine_vault_address = "0xa72F3B7e9a66bC667Eb1Cc799F08eF8c83b7AB13" if (not _env_vault or _env_vault.lower() == "0x17b7f022e4e881ea3d0847e980aeaafa6b2cc04e") else _env_vault
+        self.shine_core_address = "0xE82aEfF60113C3a6D7fD8AF10d02886d549eEd61" if (not _env_core or _env_core.lower() == "0xbc40d31ba4f7a7e5536cd1e1705ac015228ef02c") else _env_core
         self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x080205bE391Ad86a31F7cc1A947c3c438188ae71")
         self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
