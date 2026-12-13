@@ -522,12 +522,13 @@ class UltraQuantSpotBot:
         w_ord_inv = sum(float(o.get("invested", o.get("amount", 0.0))) for o in self.wallet_open_orders if o.get("side") == "BUY" and str(o.get("wallet") or "").lower() == target_w)
         copy_locked_inv = sum(float(s.get("totalCapital", s.get("invested", 0.0))) for s in getattr(self, "copy_subscribers", []) if str(s.get("wallet") or "").lower() == target_w)
         atl_locked_inv = sum(float(a.get("usdtAmount", 0.0)) for a in self.auto_loops if str(a.get("wallet") or "").lower() == target_w)
-        has_vault_funds = any(float(v or 0.0) > 0.0001 for v in v_map.values())
+        has_vault_funds = len(v_map) > 0 and any(float(v or 0.0) > 0.0001 for v in v_map.values())
         if has_vault_funds:
             calc_bal = max(0.0, round(vault_usdt - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
         else:
             base_usdt = float(self.wallet_usdt_map.get(target_w, 0.0))
-            calc_bal = max(0.0, round(base_usdt - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
+            w_pos_inv = sum(float(p.get("invested", 0.0)) for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() == target_w and not p.get("onChainVerified"))
+            calc_bal = max(0.0, round(base_usdt - w_pos_inv - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
         self.wallet_manual_balance[target_w] = calc_bal
         if target_w == str(self.connected_wallet_address or "").lower().strip():
             self.manual_test_balance = calc_bal
@@ -923,6 +924,10 @@ class UltraQuantSpotBot:
                 {"inputs": [{"internalType": "address", "name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "o", "type": "address"}, {"internalType": "address", "name": "s", "type": "address"}], "name": "allowance", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
             ]
+            code_in = w3_deploy.eth.get_code(token_in)
+            code_out = w3_deploy.eth.get_code(token_out)
+            if not code_in or len(code_in) == 0 or not code_out or len(code_out) == 0:
+                return {"status": "UNDEPLOYED_TOKEN_ON_NETWORK", "txHash": ""}
             c_in = w3_deploy.eth.contract(address=token_in, abi=erc_abi)
             c_out = w3_deploy.eth.contract(address=token_out, abi=erc_abi)
             try: in_dec = int(c_in.functions.decimals().call())
@@ -961,7 +966,7 @@ class UltraQuantSpotBot:
             ]
             quoter_c = w3_deploy.eth.contract(address=quoter_cs, abi=quoter_abi)
             best_out, best_mode, best_fee, best_path = 0, None, 500, b""
-            for ft in (100, 500, 2500):
+            for ft in (100, 500, 2500, 10000):
                 try:
                     qr = quoter_c.functions.quoteExactInputSingle((token_in, token_out, swap_in_wei, ft, 0)).call()
                     if int(qr[0]) > best_out: best_out, best_mode, best_fee = int(qr[0]), "V3_SINGLE", ft
@@ -1024,14 +1029,21 @@ class UltraQuantSpotBot:
         txh = str((res or {}).get("txHash") or "")
         w_low = str(wallet_addr or "").lower().strip()
         if res and res.get("status") == "CONFIRMED" and txh:
-            for p in self.wallet_active_positions:
-                if str(p.get("wallet") or "").lower() == w_low and (str(p.get("id")) == record_id or not record_id):
-                    p["txHash"] = txh
-                    p["onChainVerified"] = True
-            for tr in self.manual_trades_history:
-                if str(tr.get("wallet") or "").lower() == w_low and (str(tr.get("orderId")) == record_id or not record_id):
-                    tr["txHash"] = txh
-                    tr["onChainVerified"] = True
+            if record_id:
+                for p in self.wallet_active_positions:
+                    if str(p.get("wallet") or "").lower() == w_low and str(p.get("id")) == record_id:
+                        p["txHash"] = txh
+                        p["onChainVerified"] = True
+                for tr in self.manual_trades_history:
+                    if str(tr.get("wallet") or "").lower() == w_low and str(tr.get("orderId")) == record_id:
+                        tr["txHash"] = txh
+                        tr["onChainVerified"] = True
+            try:
+                await asyncio.to_thread(self.fetch_vault_manual_balances_sync, wallet_addr)
+                if w_low:
+                    self.wallet_usdt_map[w_low] = await asyncio.to_thread(self.fetch_wallet_usdt_balance, wallet_addr)
+            except Exception:
+                pass
             self.recalc_manual_balance(w_low)
             await manager.broadcast("")
         return res
@@ -2438,12 +2450,13 @@ class UltraQuantSpotBot:
             positions_list.append({
                 "id": p.get("id"),
                 "orderId": p.get("id"),
+                "symbol": str(p.get("symbol") or "SOL").upper(),
                 "round": 0,
                 "subTrade": 0,
                 "label": p.get("label", "MANUAL POSITION"),
                 "side": p.get("side", "BUY"),
-                "entryPrice": round(p_ent, 2),
-                "solAmount": round(p_sol, 4),
+                "entryPrice": round(p_ent, 6),
+                "solAmount": round(p_sol, 10),
                 "invested": round(p_inv, 2),
                 "orderType": p.get("orderType", "MARKET"),
                 "isManualWallet": True,
@@ -2462,15 +2475,16 @@ class UltraQuantSpotBot:
             open_orders_list.append({
                 "id": o.get("id"),
                 "orderId": o.get("id"),
+                "symbol": str(o.get("symbol") or "SOL").upper(),
                 "orderType": o_type,
                 "side": o.get("side", "BUY"),
-                "amount": round(o_inv, 2) if o.get("side") == "BUY" else round(o_sol, 4),
-                "solAmount": round(o_sol, 4),
+                "amount": round(o_inv, 2) if o.get("side") == "BUY" else round(o_sol, 10),
+                "solAmount": round(o_sol, 10),
                 "invested": round(o_inv, 2),
-                "price": round(o_price, 2),
-                "entryPrice": round(o_price, 2),
-                "stopPrice": round(float(o.get("stopPrice", 0.0)), 2),
-                "limitPrice": round(float(o.get("limitPrice", o_price)), 2),
+                "price": round(o_price, 6),
+                "entryPrice": round(o_price, 6),
+                "stopPrice": round(float(o.get("stopPrice", 0.0)), 6),
+                "limitPrice": round(float(o.get("limitPrice", o_price)), 6),
                 "callbackPct": float(o.get("callbackPct", 1.0)),
                 "status": o.get("status", "OPEN"),
                 "statusText": o.get("statusText", f"{o_type} {o.get('side', 'BUY')} @ ${round(o_price, 2)}"),
@@ -2485,12 +2499,13 @@ class UltraQuantSpotBot:
                 atl_inv_total += float(atl.get("usdtAmount", 0.0))
                 positions_list.insert(0, {
                     "id": atl.get("id"),
+                    "symbol": str(atl.get("symbol") or "SOL").upper(),
                     "round": 0,
                     "subTrade": 0,
                     "label": f"LOOP HOLDING ({atl.get('id')})",
                     "side": "BUY",
-                    "entryPrice": round(float(atl.get("buyExecutedPrice", self.live_price)), 2),
-                    "solAmount": round(s_bought, 4),
+                    "entryPrice": round(float(atl.get("buyExecutedPrice", self.live_price)), 6),
+                    "solAmount": round(s_bought, 10),
                     "invested": round(float(atl.get("usdtAmount", 0.0)), 2),
                     "orderType": "AUTO_LOOP",
                     "isManualWallet": True,
@@ -2501,6 +2516,7 @@ class UltraQuantSpotBot:
                 open_orders_list.insert(0, {
                     "id": atl.get("id"),
                     "orderId": atl.get("id"),
+                    "symbol": str(atl.get("symbol") or "SOL").upper(),
                     "orderType": "Auto Trailing Loop",
                     "side": "BUY",
                     "amount": atl.get("usdtAmount", 0.0),
@@ -2546,7 +2562,7 @@ class UltraQuantSpotBot:
             "tokenPrices": self.token_prices,
             "walletLockedUsdt": round(w_locked_usdt, 2),
             "walletTotalUsdt": w_total_usdt,
-            "walletSol": round(w_sol_total, 4),
+            "walletSol": round(w_sol_total, 10),
             "walletInvested": round(w_invested_total, 2),
             "walletAvgEntry": w_avg_entry,
             "walletUnrealizedPnl": w_unreal_pnl,
@@ -2946,7 +2962,7 @@ class UltraQuantSpotBot:
             "label": f"WALLET {order_type} BUY ({sym})",
             "side": "BUY",
             "entryPrice": round(target_price, 6),
-            "solAmount": round(sol_bought, 6),
+            "solAmount": round(sol_bought, 10),
             "invested": round(amount_usdt, 2),
             "orderType": order_type,
             "isManualWallet": True,
@@ -2962,7 +2978,7 @@ class UltraQuantSpotBot:
             "wallet": w_low,
             "side": "BUY",
             "price": round(target_price, 6),
-            "solAmount": round(sol_bought, 6),
+            "solAmount": round(sol_bought, 10),
             "invested": round(amount_usdt, 2),
             "fee": round(fee, 4),
             "profit": 0.0,
@@ -3167,7 +3183,7 @@ class UltraQuantSpotBot:
         if pos_id:
             if sold_sol < total_sol and len(target_positions) == 1:
                 orig = target_positions[0]
-                rem_sol = round(total_sol - sold_sol, 4)
+                rem_sol = round(total_sol - sold_sol, 10)
                 rem_inv = round(total_invested - cost_basis, 2)
                 self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
                 if rem_sol > 0:
@@ -5703,7 +5719,7 @@ class UltraQuantSpotBot:
                     fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                     self.credit_owner_fee(fee)
                     net_invest = exact_invest - fee
-                    sol_bought = round(net_invest / lim_p, 4)
+                    sol_bought = round(net_invest / lim_p, 10)
                     pos_id = "MAN_" + str(uuid.uuid4())[:6]
                     manual_pos = {
                         "id": pos_id,
@@ -5753,7 +5769,7 @@ class UltraQuantSpotBot:
                 elif side_str == "SELL" and cur_p > 0 and lim_p > 0 and cur_p >= lim_p:
                     if ord in self.wallet_open_orders:
                         self.wallet_open_orders.remove(ord)
-                    sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
+                    sold_sol = round(float(ord.get("solAmount", 0.0)), 10)
                     cost_basis = round(float(ord.get("invested", 0.0)), 2)
                     gross_val = round(sold_sol * lim_p, 2)
                     fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
@@ -5765,6 +5781,7 @@ class UltraQuantSpotBot:
                         self.recalc_manual_balance(w_low)
                     t_record = {
                         "orderId": str(ord.get("id")),
+                        "symbol": ord_sym,
                         "wallet": w_low,
                         "side": "SELL",
                         "price": lim_p,
@@ -5802,7 +5819,7 @@ class UltraQuantSpotBot:
                         if cur_p <= floor_trigger:
                             if ord in self.wallet_open_orders:
                                 self.wallet_open_orders.remove(ord)
-                            sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
+                            sold_sol = round(float(ord.get("solAmount", 0.0)), 10)
                             cost_basis = round(float(ord.get("invested", 0.0)), 2)
                             gross_val = round(sold_sol * cur_p, 2)
                             fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
@@ -5814,6 +5831,7 @@ class UltraQuantSpotBot:
                                 self.recalc_manual_balance(w_low)
                             t_record = {
                                 "orderId": str(ord.get("id")),
+                                "symbol": ord_sym,
                                 "wallet": w_low,
                                 "side": "SELL",
                                 "price": cur_p,
@@ -5944,7 +5962,7 @@ class UltraQuantSpotBot:
                         self.wallet_open_orders.remove(ord)
                     exec_fill_p = cur_p
                     if side_str == "SELL":
-                        sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
+                        sold_sol = round(float(ord.get("solAmount", 0.0)), 10)
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * exec_fill_p, 2)
                         fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
@@ -5956,6 +5974,7 @@ class UltraQuantSpotBot:
                             self.recalc_manual_balance(w_low)
                         t_record = {
                             "orderId": str(ord.get("id")),
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "side": "SELL",
                             "price": exec_fill_p,
@@ -5980,7 +5999,7 @@ class UltraQuantSpotBot:
                         fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
-                        sol_bought = round(net_invest / exec_fill_p, 4)
+                        sol_bought = round(net_invest / exec_fill_p, 10)
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
                         manual_pos = {
                             "id": pos_id,
@@ -6002,6 +6021,7 @@ class UltraQuantSpotBot:
                         self.recalc_manual_balance(w_low)
                         t_record = {
                             "orderId": str(ord.get("id")),
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "side": "BUY",
                             "price": exec_fill_p,
@@ -6049,7 +6069,7 @@ class UltraQuantSpotBot:
                     if should_exec:
                         if ord in self.wallet_open_orders:
                             self.wallet_open_orders.remove(ord)
-                        sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
+                        sold_sol = round(float(ord.get("solAmount", 0.0)), 10)
                         cost_basis = round(float(ord.get("invested", 0.0)), 2)
                         gross_val = round(sold_sol * cur_p, 2)
                         fee = round(gross_val * getattr(self, "manual_fee_pct", 0.0025), 4)
@@ -6061,6 +6081,7 @@ class UltraQuantSpotBot:
                             self.recalc_manual_balance(w_low)
                         t_record = {
                             "orderId": str(ord.get("id")),
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "side": "SELL",
                             "price": cur_p,
@@ -6102,7 +6123,7 @@ class UltraQuantSpotBot:
                         fee = round(exact_invest * getattr(self, "manual_fee_pct", 0.0025), 4)
                         self.credit_owner_fee(fee)
                         net_invest = exact_invest - fee
-                        sol_bought = round(net_invest / fill_target_p, 4)
+                        sol_bought = round(net_invest / fill_target_p, 10)
                         pos_id = "MAN_" + str(uuid.uuid4())[:6]
                         manual_pos = {
                             "id": pos_id,
@@ -6124,6 +6145,7 @@ class UltraQuantSpotBot:
                         self.recalc_manual_balance(w_low)
                         t_record = {
                             "orderId": str(ord.get("id")),
+                            "symbol": ord_sym,
                             "wallet": w_low,
                             "side": "BUY",
                             "price": cur_p,
@@ -6692,42 +6714,11 @@ async def _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone,
 
         use_qty = min(int(item.get("qty", 1)), max(1, int(claim_qty or 1)))
         prod_label = prod_override or item.get("name", "Product")
-        if int(item.get("qty", 1)) > use_qty:
-            item["qty"] = int(item.get("qty", 1)) - use_qty
-            holdings[target_idx] = item
-        else:
-            holdings.pop(target_idx)
+        item["claimStatus"] = "COMING_SOON"
+        holdings[target_idx] = item
         user_data["holdings"] = holdings
-        now_dt = datetime.now(timezone.utc)
-        orders_hist = list(user_data.get("ordersHistory", []))
-        orders_hist.insert(0, {
-            "type": "CLAIM_PHYSICAL",
-            "name": prod_label,
-            "price": float(item.get("buyPrice", 0.0)),
-            "fee": 0.0,
-            "total": float(item.get("buyPrice", 0.0)) * use_qty,
-            "profit": 0.0,
-            "courier": courier_mode,
-            "status": "Request submitted, waiting for confirmation order",
-            "time": now_dt.strftime("%H:%M:%S")
-        })
-        user_data["ordersHistory"] = orders_hist[:100]
         await persist_airdrop_user(wallet, user_data)
-
-        claim_id = "PHY_" + str(uuid.uuid4())[:6]
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
-                "id": claim_id,
-                "round": 0,
-                "sub_trade": use_qty,
-                "label": json.dumps({"wallet": wallet, "prod": prod_label, "name": full_name, "phone": phone, "courier": courier_mode, "qty": use_qty, "address": ship_addr}),
-                "entry_price": float(item.get("buyPrice", 0.0)),
-                "sol_amount": float(use_qty),
-                "invested": float(item.get("buyPrice", 0.0)) * use_qty,
-                "is_macro": False,
-                "target_price": 0.0
-            })
-        return {**user_data, "claimId": claim_id, "statusMessage": "Request submitted, waiting for confirmation order"}
+        return {**user_data, "claimId": "COMING_SOON", "statusMessage": "Coming Soon"}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
