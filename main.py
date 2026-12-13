@@ -522,8 +522,7 @@ class UltraQuantSpotBot:
         w_ord_inv = sum(float(o.get("invested", o.get("amount", 0.0))) for o in self.wallet_open_orders if o.get("side") == "BUY" and str(o.get("wallet") or "").lower() == target_w)
         copy_locked_inv = sum(float(s.get("totalCapital", s.get("invested", 0.0))) for s in getattr(self, "copy_subscribers", []) if str(s.get("wallet") or "").lower() == target_w)
         atl_locked_inv = sum(float(a.get("usdtAmount", 0.0)) for a in self.auto_loops if str(a.get("wallet") or "").lower() == target_w)
-        has_vault_funds = len(v_map) > 0 and any(float(v or 0.0) > 0.0001 for v in v_map.values())
-        if has_vault_funds:
+        if vault_usdt > 0.0001:
             calc_bal = max(0.0, round(vault_usdt - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
         else:
             base_usdt = float(self.wallet_usdt_map.get(target_w, 0.0))
@@ -903,7 +902,7 @@ class UltraQuantSpotBot:
 
     def _execute_user_manual_vault_swap_sync(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, fee_bps: int = 25):
         if not w3_deploy or not BOT_EXECUTOR_KEY or not Web3.is_address(wallet_addr) or not Web3.is_address(self.shine_vault_address):
-            return {"status": "SKIPPED_NO_WEB3", "txHash": ""}
+            return {"status": "SKIPPED_NO_WEB3", "txHash": "", "error": "Backend Web3 executor is not configured."}
         try:
             acct = w3_deploy.eth.account.from_key(BOT_EXECUTOR_KEY)
             vault_cs = Web3.to_checksum_address(self.shine_vault_address)
@@ -916,7 +915,7 @@ class UltraQuantSpotBot:
             sym = str(symbol or "SOL").upper().strip()
             tok_addr = tmap.get(sym) or self.bsc_target_token
             if not Web3.is_address(tok_addr):
-                return {"status": "INVALID_TOKEN", "txHash": ""}
+                return {"status": "INVALID_TOKEN", "txHash": "", "error": f"Unsupported token symbol: {sym}"}
             token_in = Web3.to_checksum_address(self.bsc_usdt_address if is_buy else tok_addr)
             token_out = Web3.to_checksum_address(tok_addr if is_buy else self.bsc_usdt_address)
             erc_abi = [
@@ -927,7 +926,7 @@ class UltraQuantSpotBot:
             code_in = w3_deploy.eth.get_code(token_in)
             code_out = w3_deploy.eth.get_code(token_out)
             if not code_in or len(code_in) == 0 or not code_out or len(code_out) == 0:
-                return {"status": "UNDEPLOYED_TOKEN_ON_NETWORK", "txHash": ""}
+                return {"status": "UNDEPLOYED_TOKEN_ON_NETWORK", "txHash": "", "error": f"{sym} token contract is not deployed on active BSC network."}
             c_in = w3_deploy.eth.contract(address=token_in, abi=erc_abi)
             c_out = w3_deploy.eth.contract(address=token_out, abi=erc_abi)
             try: in_dec = int(c_in.functions.decimals().call())
@@ -936,7 +935,7 @@ class UltraQuantSpotBot:
             except Exception: out_dec = 18
             amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
             if amount_in_wei <= 0:
-                return {"status": "ZERO_AMOUNT", "txHash": ""}
+                return {"status": "ZERO_AMOUNT", "txHash": "", "error": "Trade amount must be greater than zero."}
             vault_user_abi = [
                 {"inputs": [{"internalType": "address", "name": "", "type": "address"}, {"internalType": "address", "name": "", "type": "address"}], "name": "userManualBalances", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint24", "name": "_fee", "type": "uint24"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_feeBps", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeUserManualSwapV3Single", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
@@ -951,8 +950,8 @@ class UltraQuantSpotBot:
             wallet_allow_wei = int(c_in.functions.allowance(user_cs, vault_cs).call())
             vault_bal_wei = int(vc.functions.userManualBalances(user_cs, token_in).call())
             if wallet_bal_wei >= int(amount_in_wei * 0.97) and wallet_allow_wei < int(amount_in_wei * 0.97):
-                for _ in range(3):
-                    time.sleep(1.0)
+                for _ in range(6):
+                    time.sleep(1.5)
                     wallet_allow_wei = int(c_in.functions.allowance(user_cs, vault_cs).call())
                     if wallet_allow_wei >= int(amount_in_wei * 0.97):
                         break
@@ -963,7 +962,9 @@ class UltraQuantSpotBot:
             elif vault_bal_wei >= int(amount_in_wei * 0.97):
                 if vault_bal_wei < amount_in_wei: amount_in_wei = vault_bal_wei
             else:
-                return {"status": "NEEDS_APPROVAL" if wallet_bal_wei >= int(amount_in_wei * 0.97) else "INSUFFICIENT_WALLET_BALANCE", "txHash": ""}
+                if wallet_bal_wei >= int(amount_in_wei * 0.97):
+                    return {"status": "NEEDS_APPROVAL", "txHash": "", "error": f"Token approval pending for {sym if not is_buy else 'USDT'}. Please approve and retry."}
+                return {"status": "INSUFFICIENT_WALLET_BALANCE", "txHash": "", "error": f"Insufficient on-chain {sym if not is_buy else 'USDT'} balance."}
             out_before_wei = int(c_out.functions.balanceOf(user_cs).call()) if use_wallet_direct else int(vc.functions.userManualBalances(user_cs, token_out).call())
             swap_in_wei = amount_in_wei - ((amount_in_wei * fee_bps) // 10000) if is_buy else amount_in_wei
             quoter_abi = [
@@ -985,35 +986,51 @@ class UltraQuantSpotBot:
                         qr = quoter_c.functions.quoteExactInput(pk, swap_in_wei).call()
                         if int(qr[0]) > best_out: best_out, best_mode, best_path = int(qr[0]), "V3_MULTI", pk
                     except Exception: pass
-            v2_best_path = None
-            if best_out <= 0:
-                v2_abi = [{"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}]
-                v2_c = w3_deploy.eth.contract(address=v2_router_cs, abi=v2_abi)
-                v2_paths = [[token_in, token_out]] + ([[token_in, wbnb_cs, token_out]] if token_in.lower() != wbnb_cs.lower() and token_out.lower() != wbnb_cs.lower() else [])
-                for vp in v2_paths:
-                    try:
-                        amts = v2_c.functions.getAmountsOut(swap_in_wei, vp).call()
-                        if int(amts[-1]) > best_out: best_out, best_mode, v2_best_path = int(amts[-1]), "V2", vp
-                    except Exception: pass
+            v2_best_path, v2_best_out = None, 0
+            v2_abi = [{"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}]
+            v2_c = w3_deploy.eth.contract(address=v2_router_cs, abi=v2_abi)
+            v2_paths = [[token_in, token_out]] + ([[token_in, wbnb_cs, token_out]] if token_in.lower() != wbnb_cs.lower() and token_out.lower() != wbnb_cs.lower() else [])
+            for vp in v2_paths:
+                try:
+                    amts = v2_c.functions.getAmountsOut(swap_in_wei, vp).call()
+                    if int(amts[-1]) > v2_best_out: v2_best_out, v2_best_path = int(amts[-1]), vp
+                except Exception: pass
+            if best_out <= 0 and v2_best_out > 0:
+                best_out, best_mode = v2_best_out, "V2"
             if best_out <= 0 or not best_mode: return {"status": "NO_QUOTE", "txHash": "", "error": f"No DEX liquidity pool for {sym} on this network."}
             eff_slip = self.dex_slippage_bps if IS_MAINNET else max(self.dex_slippage_bps, 1500)
-            min_out_wei = max(1, int(best_out * (10000 - eff_slip) // 10000))
             deadline = int(time.time()) + 180
+            candidates = []
+            if best_mode == "V3_SINGLE":
+                m_out = max(1, int(best_out * (10000 - eff_slip) // 10000))
+                candidates.append(((vc.functions.executeUserWalletSwapV3Single if use_wallet_direct else vc.functions.executeUserManualSwapV3Single)(user_cs, router_cs, token_in, token_out, best_fee, amount_in_wei, m_out, fee_bps, deadline), 450000))
+            elif best_mode == "V3_MULTI":
+                m_out = max(1, int(best_out * (10000 - eff_slip) // 10000))
+                candidates.append(((vc.functions.executeUserWalletSwapV3Multi if use_wallet_direct else vc.functions.executeUserManualSwapV3Multi)(user_cs, router_cs, token_in, token_out, best_path, amount_in_wei, m_out, fee_bps, deadline), 550000))
+            if v2_best_out > 0 and v2_best_path:
+                m_out_v2 = max(1, int(v2_best_out * (10000 - eff_slip) // 10000))
+                candidates.append(((vc.functions.executeUserWalletSwapV2 if use_wallet_direct else vc.functions.executeUserManualSwapV2)(user_cs, v2_router_cs, token_in, token_out, v2_best_path, amount_in_wei, m_out_v2, fee_bps, deadline), 500000))
+            chosen_fn, chosen_gas, sim_err = None, 480000, ""
+            for cand_fn, cand_def_gas in candidates:
+                try:
+                    cand_fn.call({"from": acct.address})
+                    try:
+                        est = int(cand_fn.estimate_gas({"from": acct.address}))
+                        chosen_gas = min(850000, max(240000, int(est * 1.25)))
+                    except Exception:
+                        chosen_gas = cand_def_gas
+                    chosen_fn = cand_fn
+                    break
+                except Exception as sim_exc:
+                    sim_err = str(sim_exc)[:160]
+            if chosen_fn is None:
+                return {"status": "REVERT_SIMULATED", "txHash": "", "error": f"Vault simulation failed: {sim_err or 'Swap route reverted'}"}
             min_gwei = "0.1" if IS_MAINNET else "1"
             with tx_nonce_lock:
                 rpc_nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
                 nonce = max(rpc_nonce, tx_nonce_cursor.get(acct.address.lower(), rpc_nonce))
                 gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
-                if best_mode == "V3_SINGLE":
-                    fn = (vc.functions.executeUserWalletSwapV3Single if use_wallet_direct else vc.functions.executeUserManualSwapV3Single)(user_cs, router_cs, token_in, token_out, best_fee, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 400000
-                elif best_mode == "V3_MULTI":
-                    fn = (vc.functions.executeUserWalletSwapV3Multi if use_wallet_direct else vc.functions.executeUserManualSwapV3Multi)(user_cs, router_cs, token_in, token_out, best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 500000
-                else:
-                    fn = (vc.functions.executeUserWalletSwapV2 if use_wallet_direct else vc.functions.executeUserManualSwapV2)(user_cs, v2_router_cs, token_in, token_out, v2_best_path, amount_in_wei, min_out_wei, fee_bps, deadline)
-                    g_lim = 460000
-                tx = fn.build_transaction({"from": acct.address, "nonce": nonce, "gas": g_lim, "gasPrice": gas_price, "chainId": w3_deploy.eth.chain_id})
+                tx = chosen_fn.build_transaction({"from": acct.address, "nonce": nonce, "gas": chosen_gas, "gasPrice": gas_price, "chainId": w3_deploy.eth.chain_id})
                 signed_tx = w3_deploy.eth.account.sign_transaction(tx, private_key=BOT_EXECUTOR_KEY)
                 raw_tx = getattr(signed_tx, "raw_transaction", getattr(signed_tx, "rawTransaction", None))
                 sent_hash = w3_deploy.eth.send_raw_transaction(raw_tx)
@@ -1025,8 +1042,8 @@ class UltraQuantSpotBot:
                 except Exception: out_after_wei = out_before_wei
                 filled_out_human = max(0.0, float(out_after_wei - out_before_wei) / (10 ** out_dec))
                 self.fetch_vault_manual_balances_sync(wallet_addr)
-                return {"status": "CONFIRMED", "txHash": tx_hash, "filledOut": round(filled_out_human, 8)}
-            return {"status": "REVERTED", "txHash": tx_hash}
+                return {"status": "CONFIRMED", "txHash": tx_hash, "filledOut": round(filled_out_human, 10)}
+            return {"status": "REVERTED", "txHash": tx_hash, "error": f"On-chain vault swap reverted ({tx_hash[:10]}...)"}
         except Exception as exc:
             self.last_dex_error = str(exc)[:180]
             return {"status": "ERROR", "txHash": "", "error": self.last_dex_error}
