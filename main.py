@@ -230,12 +230,12 @@ class UltraQuantSpotBot:
             6: 0.20, 7: 0.25, 8: 0.25, 9: 0.0, 10: 0.0
         }
         self.bot_slot_specs = [
-            {"id": "home", "prefix": "H_", "name": "HOME", "min_fund": 8.0, "dip": 0.20, "whale_dip": 0.35},
-            {"id": "micro", "prefix": "M_", "name": "K1", "min_fund": 24.0, "dip": 0.30, "whale_dip": 0.50},
-            {"id": "killer2", "prefix": "K2_", "name": "K2", "min_fund": 48.0, "dip": 0.50, "whale_dip": 0.80},
-            {"id": "killer3", "prefix": "K3_", "name": "K3", "min_fund": 80.0, "dip": 0.60, "whale_dip": 0.95},
-            {"id": "hyper", "prefix": "HYPER_", "name": "HYPER", "min_fund": 120.0, "dip": 0.80, "whale_dip": 1.20},
-            {"id": "singularity", "prefix": "SNG_", "name": "SNG", "min_fund": 168.0, "dip": 1.00, "whale_dip": 1.50},
+            {"id": "home", "prefix": "H_", "name": "HOME DCA", "min_fund": 8.0, "dip": 0.20, "whale_dip": 0.35},
+            {"id": "micro", "prefix": "M_", "name": "APEX VELOCITY", "min_fund": 24.0, "dip": 0.30, "whale_dip": 0.50},
+            {"id": "killer2", "prefix": "K2_", "name": "QUANTUM PULSE", "min_fund": 48.0, "dip": 0.50, "whale_dip": 0.80},
+            {"id": "killer3", "prefix": "K3_", "name": "TITAN ABYSS", "min_fund": 80.0, "dip": 0.60, "whale_dip": 0.95},
+            {"id": "hyper", "prefix": "HYPER_", "name": "HYPER TITAN", "min_fund": 120.0, "dip": 0.80, "whale_dip": 1.20},
+            {"id": "singularity", "prefix": "SNG_", "name": "TITAN SINGULARITY", "min_fund": 168.0, "dip": 1.00, "whale_dip": 1.50},
             {"id": "k7", "prefix": "K7_", "name": "SOVEREIGN ALPHA", "min_fund": 224.0, "dip": 1.40, "whale_dip": 2.00},
             {"id": "k8", "prefix": "K8_", "name": "OBSIDIAN ORACLE", "min_fund": 288.0, "dip": 1.80, "whale_dip": 2.50},
             {"id": "k9", "prefix": "K9_", "name": "IMPERIAL NEXUS", "min_fund": 360.0, "dip": 2.20, "whale_dip": 3.00},
@@ -465,11 +465,11 @@ class UltraQuantSpotBot:
             }
         return {
             "USDT": self.bsc_usdt_address,
-            "BNB": "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd",
-            "SOL": "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF",
+            "BNB": self.bsc_wbnb_address,
+            "SOL": self.bsc_wbnb_address,
             "ETH": "0xd66c6B4F0be8CE5b39D52E0Fd1344c389929B378",
             "BTC": "0x6ce8dA28E2f864420840cF74474eFf5fD80E65B8",
-            "TRX": "0xCE7de646e7208a4Ef112cb6ed5038FA6cC6b12e3",
+            "TRX": self.bsc_wbnb_address,
             "SHINE": self.shine_token_address
         }
 
@@ -686,13 +686,13 @@ class UltraQuantSpotBot:
                         swap_in_wei = amount_in_wei - owner_fee_wei
                         best_out = max(1, (best_out * swap_in_wei) // amount_in_wei)
                         amount_in_wei = swap_in_wei
-            vault_view_abi = [{"inputs": [{"internalType": "address", "name": "", "type": "address"}, {"internalType": "address", "name": "", "type": "address"}], "name": "userManualBalances", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
-            v_view_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_view_abi)
+            bal_view_abi = [{"inputs": [{"internalType": "address", "name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
             try:
-                out_before_wei = int(v_view_c.functions.userManualBalances(user_cs, token_out).call())
+                out_before_wei = int(w3_deploy.eth.contract(address=token_out, abi=bal_view_abi).functions.balanceOf(vault_cs).call())
             except Exception:
                 out_before_wei = 0
-            min_out_wei = max(1, int(best_out * (10000 - self.dex_slippage_bps) // 10000))
+            eff_slip = self.dex_slippage_bps if IS_MAINNET else max(self.dex_slippage_bps, 1500)
+            min_out_wei = max(1, int(best_out * (10000 - eff_slip) // 10000))
             vault_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_abi)
             deadline = int(time.time()) + 180
             min_gwei = "0.1" if IS_MAINNET else "1"
@@ -950,6 +950,12 @@ class UltraQuantSpotBot:
             wallet_bal_wei = int(c_in.functions.balanceOf(user_cs).call())
             wallet_allow_wei = int(c_in.functions.allowance(user_cs, vault_cs).call())
             vault_bal_wei = int(vc.functions.userManualBalances(user_cs, token_in).call())
+            if wallet_bal_wei >= int(amount_in_wei * 0.97) and wallet_allow_wei < int(amount_in_wei * 0.97):
+                for _ in range(3):
+                    time.sleep(1.0)
+                    wallet_allow_wei = int(c_in.functions.allowance(user_cs, vault_cs).call())
+                    if wallet_allow_wei >= int(amount_in_wei * 0.97):
+                        break
             use_wallet_direct = False
             if wallet_bal_wei >= int(amount_in_wei * 0.97) and wallet_allow_wei >= int(amount_in_wei * 0.97):
                 if wallet_bal_wei < amount_in_wei: amount_in_wei = wallet_bal_wei
@@ -989,8 +995,9 @@ class UltraQuantSpotBot:
                         amts = v2_c.functions.getAmountsOut(swap_in_wei, vp).call()
                         if int(amts[-1]) > best_out: best_out, best_mode, v2_best_path = int(amts[-1]), "V2", vp
                     except Exception: pass
-            if best_out <= 0 or not best_mode: return {"status": "NO_QUOTE", "txHash": ""}
-            min_out_wei = max(1, int(best_out * (10000 - self.dex_slippage_bps) // 10000))
+            if best_out <= 0 or not best_mode: return {"status": "NO_QUOTE", "txHash": "", "error": f"No DEX liquidity pool for {sym} on this network."}
+            eff_slip = self.dex_slippage_bps if IS_MAINNET else max(self.dex_slippage_bps, 1500)
+            min_out_wei = max(1, int(best_out * (10000 - eff_slip) // 10000))
             deadline = int(time.time()) + 180
             min_gwei = "0.1" if IS_MAINNET else "1"
             with tx_nonce_lock:
@@ -3117,7 +3124,7 @@ class UltraQuantSpotBot:
                     asyncio.create_task(self.execute_vault_order_swap(sub_w, "SOL", False, sol_amt, exit_price, "COPY_SELL", t_rec["orderId"], gross, sol_amt))
                 asyncio.create_task(self.db_sync_state())
 
-    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False, symbol="SOL"):
+    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False, symbol="SOL", filled_usdt=0.0):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         sym = str(symbol or "SOL").upper().strip()
         sym_p = self.get_symbol_price(sym) or self.live_price
@@ -3174,10 +3181,10 @@ class UltraQuantSpotBot:
         if sold_sol <= 0:
             return
 
-        gross_value = sold_sol * eff_exit_price
+        gross_value = float(filled_usdt) if (onchain_verified and float(filled_usdt or 0.0) > 0) else (sold_sol * eff_exit_price)
         fee = gross_value * getattr(self, "manual_fee_pct", 0.0025)
         self.credit_owner_fee(fee)
-        net_value = gross_value - fee
+        net_value = float(filled_usdt) if (onchain_verified and float(filled_usdt or 0.0) > 0) else (gross_value - fee)
         user_net_profit = round(net_value - cost_basis, 4)
 
         if pos_id:
@@ -3264,7 +3271,7 @@ class UltraQuantSpotBot:
             "wallet": w_low,
             "side": "SELL",
             "price": round(eff_exit_price, 6),
-            "solAmount": round(sold_sol, 4),
+            "solAmount": round(sold_sol, 8),
             "fee": round(fee, 4),
             "profit": round(user_net_profit, 4),
             "realizedPnl": round(user_net_profit, 4),
@@ -3465,11 +3472,12 @@ class UltraQuantSpotBot:
             oc_ver = bool(ord_data.get("onChainVerified", False))
             ex_p = float(ord_data.get("execPrice") or ord_data.get("exitPrice") or sym_price)
             f_sol = float(ord_data.get("filledSol") or 0.0)
+            f_usdt = float(ord_data.get("filledUsdt") or 0.0)
             p_id = ord_data.get("posId")
             if side == "BUY":
                 return self.execute_manual_buy(amt, "MARKET", ex_p, w_low, tx_hash=tx_h, filled_sol=f_sol, onchain_verified=oc_ver, symbol=sym)
             else:
-                self.execute_manual_sell(pos_id=p_id, sell_amount_sol=amt, wallet_addr=w_low, tx_hash=tx_h, exit_price=ex_p, onchain_verified=oc_ver, symbol=sym)
+                self.execute_manual_sell(pos_id=p_id, sell_amount_sol=amt, wallet_addr=w_low, tx_hash=tx_h, exit_price=ex_p, onchain_verified=oc_ver, symbol=sym, filled_usdt=f_usdt)
             return None
 
         initial_cur_p = round(sym_price, 6)
@@ -5125,9 +5133,9 @@ class UltraQuantSpotBot:
         trade_num = self.vip_bot_round_trades_done[k_id][cur_rnd]
         pos_id = spec["prefix"] + str(uuid.uuid4())[:6]
         if borrowed_donor > 0:
-            lbl_text = f"{spec['name']} VIP R{cur_rnd} (LOAN R{borrowed_donor} #{trade_num})"
+            lbl_text = f"{spec['name']} R{cur_rnd} (LOAN R{borrowed_donor} #{trade_num})"
         else:
-            lbl_text = f"{spec['name']} VIP R{cur_rnd} (#{trade_num})"
+            lbl_text = f"{spec['name']} R{cur_rnd} (#{trade_num})"
         pos = {
             "id": pos_id,
             "round": cur_rnd,
@@ -7410,10 +7418,13 @@ async def websocket_endpoint(websocket: WebSocket):
                                     msg["amount"] = v_amt
                             v_res = await bot.dispatch_user_manual_vault_swap(sock_w, sym_m, is_b, v_amt)
                             if not v_res or v_res.get("status") != "CONFIRMED":
-                                await websocket.send_text(json.dumps({"tradeError": f"Vault swap failed: {(v_res or {}).get('status', 'ERROR')}"}))
+                                err_detail = (v_res or {}).get("error") or (v_res or {}).get("status", "ERROR")
+                                await websocket.send_text(json.dumps({"tradeError": f"Vault swap failed: {err_detail}"}))
                                 continue
                             if is_b and float(v_res.get("filledOut") or 0.0) > 0:
                                 msg["filledSol"] = float(v_res.get("filledOut"))
+                            elif (not is_b) and float(v_res.get("filledOut") or 0.0) > 0:
+                                msg["filledUsdt"] = float(v_res.get("filledOut"))
                             msg["txHash"] = v_res.get("txHash", "")
                             msg["onChainVerified"] = True
                         
