@@ -149,7 +149,7 @@ class UltraQuantSpotBot:
         self.wallet_manual_balance = {}
         self.wallet_manual_vault_balances = {}
         self.full_profit_ledger = []
-        self.token_prices = {"SOL": 0.0, "BNB": 0.0, "ETH": 0.0, "BTC": 0.0, "TRX": 0.0, "SHINE": 0.01, "USDT": 1.0}
+        self.token_prices = {"SOL": 0.0, "BNB": 0.0, "ETH": 0.0, "BTC": 0.0, "SHINE": 0.01, "USDT": 1.0}
         self.manual_vault_fee_bps = 25
         self.whale_orderflow_ratio = 50.0
         self.whale_sentiment = "NEUTRAL"
@@ -460,7 +460,6 @@ class UltraQuantSpotBot:
                 "SOL": "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF",
                 "ETH": "0x2170Ed0880ac9A755fd29B2688956BD959F933F8",
                 "BTC": "0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c",
-                "TRX": "0xCE7de646e7208a4Ef112cb6ed5038FA6cC6b12e3",
                 "SHINE": self.shine_token_address
             }
         return {
@@ -469,7 +468,6 @@ class UltraQuantSpotBot:
             "SOL": self.bsc_wbnb_address,
             "ETH": "0xd66c6B4F0be8CE5b39D52E0Fd1344c389929B378",
             "BTC": "0x6ce8dA28E2f864420840cF74474eFf5fD80E65B8",
-            "TRX": self.bsc_wbnb_address,
             "SHINE": self.shine_token_address
         }
 
@@ -842,12 +840,15 @@ class UltraQuantSpotBot:
         except Exception as exc:
             return {"verified": False, "error": f"On-chain verification failed: {str(exc)[:140]}"}
 
-    async def execute_vault_order_swap(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, trigger_price: float, order_type: str, record_id: str = "", amount_usdt: float = 0.0, sol_amount: float = 0.0):
+    async def execute_vault_order_swap(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, trigger_price: float, order_type: str, record_id: str = "", amount_usdt: float = 0.0, sol_amount: float = 0.0, quote_symbol: str = ""):
         w_low = str(wallet_addr or "").lower().strip()
         if not w_low or float(amount_in_human or 0.0) <= 0:
             return
         sym = str(symbol or "SOL").upper().strip()
-        res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, float(amount_in_human), str(record_id or ""))
+        q_map = getattr(self, "_order_quote_map", {})
+        q_sym = str(quote_symbol or q_map.get(str(record_id or ""), "USDT")).upper().strip()
+        amt_tok = (float(amount_in_human) / 0.01) if (is_buy and q_sym == "SHINE") else float(amount_in_human)
+        res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, amt_tok, str(record_id or ""), q_sym)
         if res and res.get("status") == "CONFIRMED":
             return res
         self.queue_manual_dex_prompt(w_low, "BUY" if is_buy else "SELL", amount_usdt if is_buy else 0.0, sol_amount if not is_buy else 0.0, trigger_price, order_type, record_id, sym)
@@ -900,7 +901,7 @@ class UltraQuantSpotBot:
         per_fee = fee_tot / batch_count
         return [(per_amt, per_fee) for _ in range(batch_count)]
 
-    def _execute_user_manual_vault_swap_sync(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, fee_bps: int = 25):
+    def _execute_user_manual_vault_swap_sync(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, fee_bps: int = 25, quote_symbol: str = "USDT"):
         if not w3_deploy or not BOT_EXECUTOR_KEY or not Web3.is_address(wallet_addr) or not Web3.is_address(self.shine_vault_address):
             return {"status": "SKIPPED_NO_WEB3", "txHash": "", "error": "Backend Web3 executor is not configured."}
         try:
@@ -913,11 +914,13 @@ class UltraQuantSpotBot:
             wbnb_cs = Web3.to_checksum_address(self.bsc_wbnb_address)
             tmap = self.get_manual_token_map()
             sym = str(symbol or "SOL").upper().strip()
+            q_sym = str(quote_symbol or "USDT").upper().strip()
+            quote_addr = self.shine_token_address if q_sym == "SHINE" else self.bsc_usdt_address
             tok_addr = tmap.get(sym) or self.bsc_target_token
-            if not Web3.is_address(tok_addr):
-                return {"status": "INVALID_TOKEN", "txHash": "", "error": f"Unsupported token symbol: {sym}"}
-            token_in = Web3.to_checksum_address(self.bsc_usdt_address if is_buy else tok_addr)
-            token_out = Web3.to_checksum_address(tok_addr if is_buy else self.bsc_usdt_address)
+            if not Web3.is_address(tok_addr) or not Web3.is_address(quote_addr):
+                return {"status": "INVALID_TOKEN", "txHash": "", "error": f"Unsupported token pair: {sym}/{q_sym}"}
+            token_in = Web3.to_checksum_address(quote_addr if is_buy else tok_addr)
+            token_out = Web3.to_checksum_address(tok_addr if is_buy else quote_addr)
             erc_abi = [
                 {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
@@ -1048,8 +1051,8 @@ class UltraQuantSpotBot:
             self.last_dex_error = str(exc)[:180]
             return {"status": "ERROR", "txHash": "", "error": self.last_dex_error}
 
-    async def dispatch_user_manual_vault_swap(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, record_id: str = ""):
-        res = await asyncio.to_thread(self._execute_user_manual_vault_swap_sync, wallet_addr, symbol, is_buy, amount_in_human, self.manual_vault_fee_bps)
+    async def dispatch_user_manual_vault_swap(self, wallet_addr: str, symbol: str, is_buy: bool, amount_in_human: float, record_id: str = "", quote_symbol: str = "USDT"):
+        res = await asyncio.to_thread(self._execute_user_manual_vault_swap_sync, wallet_addr, symbol, is_buy, amount_in_human, self.manual_vault_fee_bps, quote_symbol)
         txh = str((res or {}).get("txHash") or "")
         w_low = str(wallet_addr or "").lower().strip()
         if res and res.get("status") == "CONFIRMED" and txh:
@@ -1595,7 +1598,7 @@ class UltraQuantSpotBot:
                                     w_owner = next((x.lower() for x in lbl_parts if x.lower().startswith("0x")), "")
                                     pos_sym = "SOL"
                                     for x in lbl_parts:
-                                        if x.upper() in ("SOL", "BNB", "ETH", "BTC", "TRX", "SHINE", "USDT"):
+                                        if x.upper() in ("SOL", "BNB", "ETH", "BTC", "SHINE", "USDT"):
                                             pos_sym = x.upper()
                                     pos_obj["symbol"] = pos_sym
                                     pos_obj["label"] = lbl_parts[0]
@@ -2958,18 +2961,32 @@ class UltraQuantSpotBot:
         self.ts_stage = "IDLE"
         self.tb_active = False
 
-    def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr="", tx_hash="", filled_sol=0.0, onchain_verified=False, symbol="SOL"):
+    def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr="", tx_hash="", filled_sol=0.0, onchain_verified=False, symbol="SOL", quote_symbol="USDT"):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         if not w_low:
             return "Wallet address required."
         sym = str(symbol or "SOL").upper().strip()
+        q_sym = str(quote_symbol or "USDT").upper().strip()
         sym_p = self.get_symbol_price(sym) or self.live_price
         target_price = sym_p if limit_price <= 0 else float(limit_price)
-        if amount_usdt <= 0 or target_price <= 0:
-            return "Invalid order amount or live SOL price unavailable."
-        avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-        if (not onchain_verified) and avail_bal < amount_usdt:
-            amount_usdt = avail_bal
+        if q_sym == "SHINE" and float(limit_price or 0.0) > 0:
+            target_price = float(limit_price) * 0.01
+        raw_amt = float(amount_usdt or 0.0)
+        amount_usd = (raw_amt * 0.01) if q_sym == "SHINE" else raw_amt
+        if IS_MAINNET and amount_usd < 5.0:
+            return "Minimum manual trade on Mainnet is 5 USDT."
+        if amount_usd <= 0 or target_price <= 0:
+            return "Invalid order amount or live token price unavailable."
+        if q_sym == "SHINE":
+            avail_shine = float((self.wallet_manual_vault_balances.get(w_low) or {}).get("SHINE", 0.0))
+            if (not onchain_verified) and avail_shine > 0 and avail_shine < raw_amt:
+                raw_amt = avail_shine
+                amount_usd = raw_amt * 0.01
+        else:
+            avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
+            if (not onchain_verified) and avail_bal < amount_usd:
+                amount_usd = avail_bal
+        amount_usdt = amount_usd
         if amount_usdt <= 0:
             return "Insufficient USDT balance on backend for this wallet." 
         fee = amount_usdt * getattr(self, "manual_fee_pct", 0.0025)
@@ -3141,11 +3158,15 @@ class UltraQuantSpotBot:
                     asyncio.create_task(self.execute_vault_order_swap(sub_w, "SOL", False, sol_amt, exit_price, "COPY_SELL", t_rec["orderId"], gross, sol_amt))
                 asyncio.create_task(self.db_sync_state())
 
-    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False, symbol="SOL", filled_usdt=0.0):
+    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr="", tx_hash="", exit_price=0.0, onchain_verified=False, symbol="SOL", filled_usdt=0.0, quote_symbol="USDT"):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         sym = str(symbol or "SOL").upper().strip()
+        q_sym = str(quote_symbol or "USDT").upper().strip()
         sym_p = self.get_symbol_price(sym) or self.live_price
-        eff_exit_price = float(exit_price) if float(exit_price or 0.0) > 0 else float(sym_p)
+        raw_exit_p = float(exit_price or 0.0)
+        if q_sym == "SHINE" and raw_exit_p > 0:
+            raw_exit_p = raw_exit_p * 0.01
+        eff_exit_price = raw_exit_p if raw_exit_p > 0 else float(sym_p)
         if not w_low or eff_exit_price <= 0:
             return
 
@@ -3491,15 +3512,23 @@ class UltraQuantSpotBot:
             f_sol = float(ord_data.get("filledSol") or 0.0)
             f_usdt = float(ord_data.get("filledUsdt") or 0.0)
             p_id = ord_data.get("posId")
+            q_sym_ord = str(ord_data.get("quoteSymbol") or "USDT").upper().strip()
             if side == "BUY":
-                return self.execute_manual_buy(amt, "MARKET", ex_p, w_low, tx_hash=tx_h, filled_sol=f_sol, onchain_verified=oc_ver, symbol=sym)
+                return self.execute_manual_buy(amt, "MARKET", ex_p, w_low, tx_hash=tx_h, filled_sol=f_sol, onchain_verified=oc_ver, symbol=sym, quote_symbol=q_sym_ord)
             else:
-                self.execute_manual_sell(pos_id=p_id, sell_amount_sol=amt, wallet_addr=w_low, tx_hash=tx_h, exit_price=ex_p, onchain_verified=oc_ver, symbol=sym, filled_usdt=f_usdt)
+                self.execute_manual_sell(pos_id=p_id, sell_amount_sol=amt, wallet_addr=w_low, tx_hash=tx_h, exit_price=ex_p, onchain_verified=oc_ver, symbol=sym, filled_usdt=f_usdt, quote_symbol=q_sym_ord)
             return None
 
+        if not hasattr(self, "_order_quote_map"):
+            self._order_quote_map = {}
+        self._order_quote_map[str(o_id)] = q_sym_ord
+        q_scale = 0.01 if q_sym_ord == "SHINE" else 1.0
+        price = float(price or 0.0) * q_scale
         initial_cur_p = round(sym_price, 6)
-        trig_target_p = round(float(ord_data.get("stopPrice", 0.0)), 6)
-        raw_limit_p = round(float(ord_data.get("limitPrice", price)), 6)
+        trig_target_p = round(float(ord_data.get("stopPrice", 0.0)) * q_scale, 6)
+        raw_limit_p = round(float(ord_data.get("limitPrice", 0.0)) * q_scale, 6)
+        if raw_limit_p <= 0:
+            raw_limit_p = round(price, 6)
         if o_type in ["TRAILING_STOP", "TRAILING"] and price <= 0:
             price = initial_cur_p
         elif o_type == "TRIGGER" and price <= 0 and trig_target_p > 0:
@@ -3510,11 +3539,19 @@ class UltraQuantSpotBot:
         exact_order_price = round(price, 6)
 
         if side == "BUY":
-            avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-            if avail_bal < amt or amt <= 0 or exact_order_price <= 0:
-                return f"Insufficient USDT or invalid price (Avail: ${avail_bal:.2f}, Req: ${amt:.2f})." 
-            sol_qty = round(amt / exact_order_price, 4)
-            inv_amt = amt
+            amt_usd = amt * q_scale
+            if IS_MAINNET and amt_usd < 5.0:
+                return "Minimum manual trade on Mainnet is 5 USDT."
+            if q_sym_ord == "SHINE":
+                avail_q = float((self.wallet_manual_vault_balances.get(w_low) or {}).get("SHINE", 0.0))
+                if avail_q < amt or amt <= 0 or exact_order_price <= 0:
+                    return f"Insufficient SHINE or invalid price (Avail: {avail_q:.2f} SHINE, Req: {amt:.2f} SHINE)."
+            else:
+                avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
+                if avail_bal < amt_usd or amt_usd <= 0 or exact_order_price <= 0:
+                    return f"Insufficient USDT or invalid price (Avail: ${avail_bal:.2f}, Req: ${amt_usd:.2f})."
+            sol_qty = round(amt_usd / exact_order_price, 6)
+            inv_amt = amt_usd
         else:
             if exact_order_price <= 0 and trig_target_p <= 0:
                 return
@@ -3589,6 +3626,7 @@ class UltraQuantSpotBot:
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
 
+        order_obj["quoteSymbol"] = q_sym_ord
         self.wallet_open_orders.insert(0, order_obj)
         self.recalc_manual_balance(w_low)
         lbl_meta = f"ORD|{o_type}|{side}|{cb_pct}|{init_act_p}|{trig_target_p}|{exec_limit_p}|{1 if is_act_init else 0}|{w_low}|{sym}"
@@ -3616,9 +3654,16 @@ class UltraQuantSpotBot:
         await self.db_sync_state()
         await manager.broadcast("")
 
-    def create_auto_loop_order(self, usdt_amt, buy_trigger, buy_cb, sell_trigger, sell_cb, auto_repeat=True, slot_id=None, wallet_addr="", symbol="SOL"):
+    def create_auto_loop_order(self, usdt_amt, buy_trigger, buy_cb, sell_trigger, sell_cb, auto_repeat=True, slot_id=None, wallet_addr="", symbol="SOL", quote_symbol="USDT"):
         w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
         sym = str(symbol or "SOL").upper().strip()
+        q_sym = str(quote_symbol or "USDT").upper().strip()
+        q_scale = 0.01 if q_sym == "SHINE" else 1.0
+        usdt_amt = float(usdt_amt or 0.0) * q_scale
+        buy_trigger = float(buy_trigger or 0.0) * q_scale
+        sell_trigger = float(sell_trigger or 0.0) * q_scale
+        if IS_MAINNET and usdt_amt < 5.0:
+            return
         if not w_low or usdt_amt <= 0 or buy_trigger <= 0 or sell_trigger <= 0:
             return
 
@@ -5919,6 +5964,7 @@ class UltraQuantSpotBot:
                             self.recalc_manual_balance(w_low)
                             t_record = {
                                 "orderId": str(ord.get("id")),
+                                "symbol": ord_sym,
                                 "wallet": w_low,
                                 "side": "BUY",
                                 "price": cur_p,
@@ -7433,17 +7479,28 @@ async def websocket_endpoint(websocket: WebSocket):
                                 if v_sym_now > 0.0 and v_amt > v_sym_now and v_amt <= v_sym_now * 1.03:
                                     v_amt = v_sym_now
                                     msg["amount"] = v_amt
-                            v_res = await bot.dispatch_user_manual_vault_swap(sock_w, sym_m, is_b, v_amt)
-                            if not v_res or v_res.get("status") != "CONFIRMED":
-                                err_detail = (v_res or {}).get("error") or (v_res or {}).get("status", "ERROR")
-                                await websocket.send_text(json.dumps({"tradeError": f"Vault swap failed: {err_detail}"}))
+                            q_sym_m = str(msg.get("quoteSymbol") or "USDT").upper().strip()
+                            sym_p_now = float(bot.get_symbol_price(sym_m) or bot.live_price or 0.0)
+                            usd_check_amt = (v_amt * (0.01 if q_sym_m == "SHINE" else 1.0)) if is_b else (v_amt * sym_p_now)
+                            if IS_MAINNET and usd_check_amt < 5.0:
+                                await websocket.send_text(json.dumps({"tradeError": "Minimum manual trade on Mainnet is 5 USDT. Use zero-fee Swap for 1+ USDT."}))
                                 continue
-                            if is_b and float(v_res.get("filledOut") or 0.0) > 0:
-                                msg["filledSol"] = float(v_res.get("filledOut"))
-                            elif (not is_b) and float(v_res.get("filledOut") or 0.0) > 0:
-                                msg["filledUsdt"] = float(v_res.get("filledOut"))
-                            msg["txHash"] = v_res.get("txHash", "")
-                            msg["onChainVerified"] = True
+                            v_res = await bot.dispatch_user_manual_vault_swap(sock_w, sym_m, is_b, v_amt, str(msg.get("orderId") or ""), q_sym_m)
+                            if not v_res or v_res.get("status") != "CONFIRMED":
+                                st_code = str((v_res or {}).get("status") or "")
+                                if (not IS_MAINNET) and st_code in ("SKIPPED_NO_WEB3", "NO_QUOTE", "UNDEPLOYED_TOKEN_ON_NETWORK", "REVERT_SIMULATED", "INSUFFICIENT_WALLET_BALANCE", "NEEDS_APPROVAL"):
+                                    msg["onChainVerified"] = False
+                                else:
+                                    err_detail = (v_res or {}).get("error") or st_code or "ERROR"
+                                    await websocket.send_text(json.dumps({"tradeError": f"Vault swap failed: {err_detail}"}))
+                                    continue
+                            else:
+                                if is_b and float(v_res.get("filledOut") or 0.0) > 0:
+                                    msg["filledSol"] = float(v_res.get("filledOut"))
+                                elif (not is_b) and float(v_res.get("filledOut") or 0.0) > 0:
+                                    msg["filledUsdt"] = float(v_res.get("filledOut"))
+                                msg["txHash"] = v_res.get("txHash", "")
+                                msg["onChainVerified"] = True
                         
                         else:
                             ver = await asyncio.to_thread(bot.verify_manual_dex_tx, tx_h, sock_w)
@@ -7475,7 +7532,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     a_rep = bool(msg.get("autoRepeat", True))
                     s_id = msg.get("slotId", None)
                     s_sym = str(msg.get("symbol") or "SOL").upper().strip()
-                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w, s_sym)
+                    s_qsym = str(msg.get("quoteSymbol") or "USDT").upper().strip()
+                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w, s_sym, s_qsym)
                 elif action == "START_COPY_TRADE":
                     if not sock_w or not _ws_wallet_authorized(sock_w):
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
@@ -7594,8 +7652,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
 async def run_backend_price_feed():
     endpoints = [
-        "wss://stream.binance.com:9443/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker/trxusdt@miniTicker",
-        "wss://data-stream.binance.vision/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker/trxusdt@miniTicker"
+        "wss://stream.binance.com:9443/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker",
+        "wss://data-stream.binance.vision/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker"
     ]
     ep_idx = 0
     last_broadcast_ts = 0.0
