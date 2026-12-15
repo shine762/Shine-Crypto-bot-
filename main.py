@@ -2983,20 +2983,12 @@ class UltraQuantSpotBot:
                 raw_amt = avail_shine
                 amount_usd = raw_amt * 0.01
         else:
-            avail_bal = float(self.wallet_manual_balance.get(w_low, 0.0))
-            if avail_bal <= 0:
-                avail_bal = float(self.wallet_usdt_map.get(w_low, 0.0))
-            if avail_bal < amount_usd and avail_bal > 0:
+            avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
+            if (not onchain_verified) and avail_bal < amount_usd:
                 amount_usd = avail_bal
         amount_usdt = amount_usd
         if amount_usdt <= 0:
-            onchain_check = self.fetch_wallet_usdt_balance(w_low)
-            if onchain_check > 0:
-                self.wallet_usdt_map[w_low] = onchain_check
-                self.recalc_manual_balance(w_low)
-                amount_usdt = min(onchain_check, amount_usd or onchain_check)
-            if amount_usdt <= 0:
-                return "Insufficient USDT balance for this trade. Please verify wallet balance." 
+            return "Insufficient USDT balance on backend for this wallet." 
         fee = amount_usdt * getattr(self, "manual_fee_pct", 0.0025)
         self.credit_owner_fee(fee)
         net_invest = amount_usdt - fee
@@ -3234,12 +3226,11 @@ class UltraQuantSpotBot:
         user_net_profit = round(net_value - cost_basis, 4)
 
         if pos_id:
-            target_id_str = str(pos_id).upper()
             if sold_sol < total_sol and len(target_positions) == 1:
                 orig = target_positions[0]
                 rem_sol = round(total_sol - sold_sol, 10)
                 rem_inv = round(total_invested - cost_basis, 2)
-                self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("id", "")).upper() != target_id_str]
+                self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
                 if rem_sol > 0:
                     rem_pos = {
                         "id": "MAN_" + str(uuid.uuid4())[:6],
@@ -3271,7 +3262,7 @@ class UltraQuantSpotBot:
                         "exec_type": f"REMAINING_HOLDING|{w_low}"
                     }))
             else:
-                self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("id", "")).upper() != str(pos_id).upper()]
+                self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
         elif sold_sol >= total_sol:
             self.wallet_active_positions = [p for p in self.wallet_active_positions if not (str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym)]
         else:
@@ -5679,7 +5670,7 @@ class UltraQuantSpotBot:
             base = float(prod["basePrice"])
             cur = float(prod["currentPrice"])
             revert_pull = ((base - cur) / base) * 0.04
-            step_pct = revert_pull
+            step_pct = random.uniform(-0.004, 0.004) + revert_pull
             new_p = max(base * 0.75, min(base * 1.35, cur * (1.0 + step_pct)))
             prod["currentPrice"] = round(new_p, 4)
             prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
