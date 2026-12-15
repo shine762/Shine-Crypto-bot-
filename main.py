@@ -5679,7 +5679,7 @@ class UltraQuantSpotBot:
             base = float(prod["basePrice"])
             cur = float(prod["currentPrice"])
             revert_pull = ((base - cur) / base) * 0.04
-            step_pct = random.uniform(-0.004, 0.004) + revert_pull
+            step_pct = revert_pull
             new_p = max(base * 0.75, min(base * 1.35, cur * (1.0 + step_pct)))
             prod["currentPrice"] = round(new_p, 4)
             prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
