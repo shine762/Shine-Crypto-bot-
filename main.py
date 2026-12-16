@@ -148,6 +148,7 @@ class UltraQuantSpotBot:
         self.wallet_manual_pnl = {}
         self.wallet_manual_balance = {}
         self.wallet_manual_vault_balances = {}
+        self.wallet_manual_direct_balances = {}
         self.full_profit_ledger = []
         self.token_prices = {"SOL": 0.0, "BNB": 0.0, "ETH": 0.0, "BTC": 0.0, "SHINE": 0.01, "USDT": 1.0}
         self.manual_vault_fee_bps = 25
@@ -486,26 +487,38 @@ class UltraQuantSpotBot:
             vault_cs = Web3.to_checksum_address(self.shine_vault_address)
             user_cs = Web3.to_checksum_address(wallet_addr)
             v_abi = [{"inputs": [{"internalType": "address", "name": "", "type": "address"}, {"internalType": "address", "name": "", "type": "address"}], "name": "userManualBalances", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
-            e_abi = [{"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"}]
+            e_abi = [
+                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "a", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
+            ]
             vc = w3_deploy.eth.contract(address=vault_cs, abi=v_abi)
             tmap = self.get_manual_token_map()
             out = {}
+            direct_out = {}
             for sym, taddr in tmap.items():
                 if not Web3.is_address(taddr):
                     out[sym] = 0.0
+                    direct_out[sym] = 0.0
                     continue
                 try:
                     tcs = Web3.to_checksum_address(taddr)
+                    tc = w3_deploy.eth.contract(address=tcs, abi=e_abi)
                     raw_u = int(vc.functions.userManualBalances(user_cs, tcs).call())
+                    raw_w = int(tc.functions.balanceOf(user_cs).call())
                     dec = 18
                     try:
-                        dec = int(w3_deploy.eth.contract(address=tcs, abi=e_abi).functions.decimals().call())
+                        dec = int(tc.functions.decimals().call())
                     except Exception:
                         pass
-                    out[sym] = round(float(raw_u) / (10 ** dec), 6)
+                    out[sym] = round(float(raw_u) / (10 ** dec), 8)
+                    direct_out[sym] = round(float(raw_w) / (10 ** dec), 8)
                 except Exception:
                     out[sym] = 0.0
+                    direct_out[sym] = 0.0
             self.wallet_manual_vault_balances[wallet_addr.lower()] = out
+            self.wallet_manual_direct_balances[wallet_addr.lower()] = direct_out
+            if direct_out.get("USDT", 0.0) > 0 or wallet_addr.lower() not in self.wallet_usdt_map:
+                self.wallet_usdt_map[wallet_addr.lower()] = round(direct_out.get("USDT", 0.0), 2)
             return out
         except Exception:
             return {}
@@ -850,6 +863,19 @@ class UltraQuantSpotBot:
         amt_tok = (float(amount_in_human) / 0.01) if (is_buy and q_sym == "SHINE") else float(amount_in_human)
         res = await self.dispatch_user_manual_vault_swap(w_low, sym, is_buy, amt_tok, str(record_id or ""), q_sym)
         if res and res.get("status") == "CONFIRMED":
+            filled_out = float(res.get("filledOut") or 0.0)
+            if is_buy and filled_out > 0.0 and record_id:
+                for p in self.wallet_active_positions:
+                    if str(p.get("wallet") or "").lower() == w_low and str(p.get("id")) == str(record_id):
+                        p["solAmount"] = round(filled_out, 8)
+                for lp in self.auto_loops:
+                    if str(lp.get("wallet") or "").lower() == w_low and (str(lp.get("id")) == str(record_id) or str(record_id).startswith(str(lp.get("id")) + "_")):
+                        lp["solBought"] = round(filled_out, 8)
+                for sub in getattr(self, "copy_subscribers", []):
+                    if str(sub.get("wallet") or "").lower() == w_low:
+                        for cp in sub.get("activePositions", []):
+                            if str(cp.get("posId")) == str(record_id):
+                                cp["solAmount"] = round(filled_out, 8)
             return res
         self.queue_manual_dex_prompt(w_low, "BUY" if is_buy else "SELL", amount_usdt if is_buy else 0.0, sol_amount if not is_buy else 0.0, trigger_price, order_type, record_id, sym)
         return None
@@ -959,13 +985,14 @@ class UltraQuantSpotBot:
                     if wallet_allow_wei >= int(amount_in_wei * 0.97):
                         break
             use_wallet_direct = False
-            if wallet_bal_wei >= int(amount_in_wei * 0.97) and wallet_allow_wei >= int(amount_in_wei * 0.97):
+            min_ratio = 0.90 if not is_buy else 0.97
+            if wallet_bal_wei >= int(amount_in_wei * min_ratio) and wallet_allow_wei >= int(amount_in_wei * min_ratio):
                 if wallet_bal_wei < amount_in_wei: amount_in_wei = wallet_bal_wei
                 use_wallet_direct = True
-            elif vault_bal_wei >= int(amount_in_wei * 0.97):
+            elif vault_bal_wei >= int(amount_in_wei * min_ratio):
                 if vault_bal_wei < amount_in_wei: amount_in_wei = vault_bal_wei
             else:
-                if wallet_bal_wei >= int(amount_in_wei * 0.97):
+                if wallet_bal_wei >= int(amount_in_wei * min_ratio):
                     return {"status": "NEEDS_APPROVAL", "txHash": "", "error": f"Token approval pending for {sym if not is_buy else 'USDT'}. Please approve and retry."}
                 return {"status": "INSUFFICIENT_WALLET_BALANCE", "txHash": "", "error": f"Insufficient on-chain {sym if not is_buy else 'USDT'} balance."}
             out_before_wei = int(c_out.functions.balanceOf(user_cs).call()) if use_wallet_direct else int(vc.functions.userManualBalances(user_cs, token_out).call())
@@ -3497,6 +3524,7 @@ class UltraQuantSpotBot:
             return
 
         sym = str(ord_data.get("symbol", "SOL")).upper().strip()
+        q_sym_ord = str(ord_data.get("quoteSymbol") or "USDT").upper().strip()
         sym_price = self.get_symbol_price(sym) or self.live_price
         o_type = str(ord_data.get("orderType", "MARKET")).upper().replace(" ", "_")
         side = "BUY" if action == "MANUAL_BUY" else ("SELL" if action == "MANUAL_SELL" else str(ord_data.get("side", "BUY")).upper())
@@ -3512,7 +3540,6 @@ class UltraQuantSpotBot:
             f_sol = float(ord_data.get("filledSol") or 0.0)
             f_usdt = float(ord_data.get("filledUsdt") or 0.0)
             p_id = ord_data.get("posId")
-            q_sym_ord = str(ord_data.get("quoteSymbol") or "USDT").upper().strip()
             if side == "BUY":
                 return self.execute_manual_buy(amt, "MARKET", ex_p, w_low, tx_hash=tx_h, filled_sol=f_sol, onchain_verified=oc_ver, symbol=sym, quote_symbol=q_sym_ord)
             else:
@@ -3561,7 +3588,7 @@ class UltraQuantSpotBot:
             sym_pos_list = [p for p in list(self.wallet_active_positions) if str(p.get("wallet") or "").lower() == w_low and str(p.get("symbol") or "SOL").upper() == sym]
             user_pos_list = sym_pos_list if sym_pos_list else [p for p in list(self.wallet_active_positions) if str(p.get("wallet") or "").lower() == w_low]
             total_avail_pos = sum(float(p.get("solAmount", 0.0)) for p in user_pos_list)
-            v_sym_bal = float((self.wallet_manual_vault_balances.get(w_low) or {}).get(sym, 0.0))
+            v_sym_bal = max(float((self.wallet_manual_vault_balances.get(w_low) or {}).get(sym, 0.0)), float((self.wallet_manual_direct_balances.get(w_low) or {}).get(sym, 0.0)))
             locked_sym_sell = sum(float(o.get("solAmount", 0.0)) for o in self.wallet_open_orders if str(o.get("wallet") or "").lower() == w_low and o.get("side") == "SELL" and str(o.get("symbol") or "SOL").upper() == sym)
             avail_vault_tok = max(0.0, v_sym_bal - locked_sym_sell)
             total_avail_sol = max(total_avail_pos, avail_vault_tok)
@@ -3663,9 +3690,9 @@ class UltraQuantSpotBot:
         buy_trigger = float(buy_trigger or 0.0) * q_scale
         sell_trigger = float(sell_trigger or 0.0) * q_scale
         if IS_MAINNET and usdt_amt < 5.0:
-            return
+            return "Minimum Shine Auto Trailing amount on Mainnet is 5 USDT."
         if not w_low or usdt_amt <= 0 or buy_trigger <= 0 or sell_trigger <= 0:
-            return
+            return "Invalid Auto Trailing amount or trigger price."
 
         if slot_id:
             for loop in self.auto_loops:
@@ -3703,10 +3730,10 @@ class UltraQuantSpotBot:
 
         user_loops = [a for a in self.auto_loops if str(a.get("wallet") or "").lower() == w_low]
         if len(user_loops) >= 10:
-            return
+            return "Maximum 10 Shine Auto Trailing slots reached."
         avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
         if round(avail_bal, 2) < round(usdt_amt, 2):
-            return
+            return f"Insufficient USDT balance (Avail: ${avail_bal:.2f}, Req: ${usdt_amt:.2f})."
 
         usdt_amt = round(min(avail_bal, usdt_amt), 2)
         loop_id = str(slot_id) if slot_id else ("ATL_" + str(uuid.uuid4())[:6])
@@ -7474,11 +7501,12 @@ async def websocket_endpoint(websocket: WebSocket):
                             is_b = (action == "MANUAL_BUY" or str(msg.get("side", "BUY")).upper() == "BUY")
                             v_amt = float(msg.get("amount", 0.0))
                             if not is_b:
-                                v_sym_now = float((bot.wallet_manual_vault_balances.get(sock_w.lower()) or {}).get(sym_m, 0.0))
+                                w_low_m = sock_w.lower()
+                                v_sym_now = max(float((bot.wallet_manual_vault_balances.get(w_low_m) or {}).get(sym_m, 0.0)), float((bot.wallet_manual_direct_balances.get(w_low_m) or {}).get(sym_m, 0.0)))
                                 if v_sym_now <= 0.0:
                                     await asyncio.to_thread(bot.fetch_vault_manual_balances_sync, sock_w)
-                                    v_sym_now = float((bot.wallet_manual_vault_balances.get(sock_w.lower()) or {}).get(sym_m, 0.0))
-                                if v_sym_now > 0.0 and v_amt > v_sym_now and v_amt <= v_sym_now * 1.03:
+                                    v_sym_now = max(float((bot.wallet_manual_vault_balances.get(w_low_m) or {}).get(sym_m, 0.0)), float((bot.wallet_manual_direct_balances.get(w_low_m) or {}).get(sym_m, 0.0)))
+                                if v_sym_now > 0.0 and v_amt > v_sym_now and v_amt <= v_sym_now * 1.05:
                                     v_amt = v_sym_now
                                     msg["amount"] = v_amt
                             q_sym_m = str(msg.get("quoteSymbol") or "USDT").upper().strip()
@@ -7490,11 +7518,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             v_res = await bot.dispatch_user_manual_vault_swap(sock_w, sym_m, is_b, v_amt, str(msg.get("orderId") or ""), q_sym_m)
                             if not v_res or v_res.get("status") != "CONFIRMED":
                                 st_code = str((v_res or {}).get("status") or "")
-                                if (not IS_MAINNET) and st_code in ("SKIPPED_NO_WEB3", "NO_QUOTE", "UNDEPLOYED_TOKEN_ON_NETWORK", "REVERT_SIMULATED", "INSUFFICIENT_WALLET_BALANCE", "NEEDS_APPROVAL"):
+                                if (not IS_MAINNET) and st_code == "SKIPPED_NO_WEB3":
                                     msg["onChainVerified"] = False
                                 else:
                                     err_detail = (v_res or {}).get("error") or st_code or "ERROR"
-                                    await websocket.send_text(json.dumps({"tradeError": f"Vault swap failed: {err_detail}"}))
+                                    await websocket.send_text(json.dumps({"tradeError": f"PancakeSwap failed: {err_detail}"}))
                                     continue
                             else:
                                 if is_b and float(v_res.get("filledOut") or 0.0) > 0:
@@ -7516,6 +7544,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     else:
                         bot.recalc_manual_balance(sock_w)
                         await websocket.send_text(json.dumps(bot.get_state(sock_w)))
+                        tx_ok = str(msg.get("txHash") or "").strip()
+                        lbl_msg = f"PancakeSwap Swap Confirmed! Tx: {tx_ok[:10]}..." if tx_ok else "Order Placed Successfully!"
+                        await websocket.send_text(json.dumps({"tradeSuccess": True, "action": action, "txHash": tx_ok, "tradeMessage": lbl_msg}))
                 elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
                     if not sock_w or not _ws_wallet_authorized(sock_w):
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
@@ -7535,7 +7566,12 @@ async def websocket_endpoint(websocket: WebSocket):
                     s_id = msg.get("slotId", None)
                     s_sym = str(msg.get("symbol") or "SOL").upper().strip()
                     s_qsym = str(msg.get("quoteSymbol") or "USDT").upper().strip()
-                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w, s_sym, s_qsym)
+                    atl_err = bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w, s_sym, s_qsym)
+                    if atl_err:
+                        await websocket.send_text(json.dumps({"tradeError": atl_err}))
+                    else:
+                        await websocket.send_text(json.dumps(bot.get_state(sock_w)))
+                        await websocket.send_text(json.dumps({"tradeSuccess": True, "action": action, "tradeMessage": f"Shine Auto Trailing Started ({s_sym}/{s_qsym})!"}))
                 elif action == "START_COPY_TRADE":
                     if not sock_w or not _ws_wallet_authorized(sock_w):
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
