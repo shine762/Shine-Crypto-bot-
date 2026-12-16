@@ -227,8 +227,8 @@ class UltraQuantSpotBot:
         self.charity_tb_lowest = 0.0
         self.charity_last_ref_price = 0.0
         self.round_allocations = {
-            1: 0.02, 2: 0.04, 3: 0.06, 4: 0.08, 5: 0.10,
-            6: 0.20, 7: 0.25, 8: 0.25, 9: 0.0, 10: 0.0
+            1: 0.08, 2: 0.08, 3: 0.08, 4: 0.08, 5: 0.08,
+            6: 0.15, 7: 0.20, 8: 0.25, 9: 0.0, 10: 0.0
         }
         self.bot_slot_specs = [
             {"id": "home", "prefix": "H_", "name": "HOME DCA", "min_fund": 8.0, "dip": 0.20, "whale_dip": 0.35},
@@ -2571,7 +2571,7 @@ class UltraQuantSpotBot:
             unrealized_pnl = current_val - all_invested
             pnl_pct = (unrealized_pnl / all_invested) * 100.0
 
-        alloc_pct = round(self.round_allocations.get(self.active_round, 0.02) * 100.0, 2)
+        alloc_pct = round(self.round_allocations.get(self.active_round, 0.08) * 100.0, 2)
         combined_entry = (all_invested / all_sol) if all_sol > 0 else 0.0
 
         def calc_bot_ts_state(pos_list, rules, floor_mult):
@@ -2940,16 +2940,20 @@ class UltraQuantSpotBot:
         return self.grid_top - ((round_num - 1) * 25.0)
 
     def get_eligible_donor_rounds(self, cur_rnd):
-        return [r for r in range(1, 9) if r != cur_rnd]
+        if cur_rnd in (1, 2, 3):
+            return [r for r in (3, 2, 1) if r != cur_rnd]
+        if 4 <= cur_rnd <= 8:
+            return list(range(cur_rnd - 1, 0, -1))
+        return []
 
     def allocate_round_budget(self, spent_dict, borrowed_dict, cur_rnd, target_size, total_pool_budget):
         if cur_rnd in [9, 10] or total_pool_budget <= 0:
             return False, 0
         donors = self.get_eligible_donor_rounds(cur_rnd)
         eligible_rounds = [cur_rnd] + donors
-        total_elig_cap = sum(self.round_allocations.get(r, 0.0) * total_pool_budget for r in eligible_rounds)
+        total_elig_cap = round(sum(self.round_allocations.get(r, 0.0) * total_pool_budget for r in eligible_rounds), 2)
         if total_elig_cap < target_size:
-            total_elig_cap = float(total_pool_budget)
+            total_elig_cap = round(min(float(total_pool_budget), float(target_size)), 2)
         total_elig_spent = sum(spent_dict.get(r, 0.0) for r in eligible_rounds)
         if (total_elig_cap - total_elig_spent + 0.05) < target_size:
             return False, 0
@@ -2986,7 +2990,7 @@ class UltraQuantSpotBot:
         cur_p = float(self.live_price)
         cur_rnd = self.active_round
 
-        for r_chk in [8, 7, 6, 5]:
+        for r_chk in [8, 7, 6, 5, 4]:
             r_top = self.get_round_top_price(r_chk)
             if cur_p >= (r_top - 1.0) or cur_rnd < r_chk:
                 for p in list(self.active_positions):
@@ -3065,7 +3069,7 @@ class UltraQuantSpotBot:
                 return
         allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, max(target_size, cfg["bot_fund"]))
         if not allowed:
-            if reg_open == 0 or (self.usdt_balance >= target_size and reg_open < max_allowed_slots):
+            if reg_open == 0:
                 self.home_round_spent[cur_rnd] = round(self.home_round_spent.get(cur_rnd, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4277,7 +4281,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.hyper_round_spent, self.hyper_round_borrowed, h_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if h_open == 0 or (self.usdt_balance >= target_size and h_open < max_allowed_slots):
+            if h_open == 0:
                 self.hyper_round_spent[h_round] = round(self.hyper_round_spent.get(h_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4500,7 +4504,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.micro_round_spent, self.micro_round_borrowed, m_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if m_open == 0 or (self.usdt_balance >= target_size and m_open < max_allowed_slots):
+            if m_open == 0:
                 self.micro_round_spent[m_round] = round(self.micro_round_spent.get(m_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4724,7 +4728,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.killer2_round_spent, self.killer2_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if k2_open == 0 or (self.usdt_balance >= target_size and k2_open < max_allowed_slots):
+            if k2_open == 0:
                 self.killer2_round_spent[k_round] = round(self.killer2_round_spent.get(k_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4951,7 +4955,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.killer3_round_spent, self.killer3_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if k3_open == 0 or (self.usdt_balance >= target_size and k3_open < max_allowed_slots):
+            if k3_open == 0:
                 self.killer3_round_spent[k_round] = round(self.killer3_round_spent.get(k_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -5178,7 +5182,7 @@ class UltraQuantSpotBot:
         is_macro_vault_hold = False
         allowed, borrowed_donor_round = self.allocate_round_budget(self.singularity_round_spent, self.singularity_round_borrowed, cur_rnd, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if sng_open == 0 or (self.usdt_balance >= target_size and sng_open < allowed_slots):
+            if sng_open == 0:
                 self.singularity_round_spent[cur_rnd] = round(self.singularity_round_spent.get(cur_rnd, 0.0) + target_size, 2)
                 borrowed_donor_round = 0
             else:
@@ -5409,7 +5413,7 @@ class UltraQuantSpotBot:
                 return
         allowed, borrowed_donor = self.allocate_round_budget(self.vip_bot_round_spent[k_id], self.vip_bot_round_borrowed[k_id], cur_rnd, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if v_open == 0 or (self.usdt_balance >= target_size and v_open < allowed_slots):
+            if v_open == 0:
                 self.vip_bot_round_spent[k_id][cur_rnd] = round(self.vip_bot_round_spent[k_id].get(cur_rnd, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
