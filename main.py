@@ -3499,7 +3499,7 @@ class UltraQuantSpotBot:
         sym = str(ord_data.get("symbol", "SOL")).upper().strip()
         sym_price = self.get_symbol_price(sym) or self.live_price
         o_type = str(ord_data.get("orderType", "MARKET")).upper().replace(" ", "_")
-        side = str(ord_data.get("side", "BUY")).upper()
+        side = "BUY" if action == "MANUAL_BUY" else ("SELL" if action == "MANUAL_SELL" else str(ord_data.get("side", "BUY")).upper())
         amt = float(ord_data.get("amount", 0.0))
         price = float(ord_data.get("price", 0.0))
         cb_pct = float(ord_data.get("callbackPct", 1.0))
@@ -7465,6 +7465,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         continue
                     msg["walletAddress"] = sock_w
                     is_mkt_exec = action in ["MANUAL_BUY", "MANUAL_SELL"] or (action in ["CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER"] and str(msg.get("orderType", "MARKET")).upper() == "MARKET")
+                    if action in ["MANUAL_BUY", "MANUAL_SELL"]:
+                        msg["side"] = "BUY" if action == "MANUAL_BUY" else "SELL"
                     if is_mkt_exec and w3_deploy:
                         tx_h = str(msg.get("txHash") or "").strip()
                         sym_m = str(msg.get("symbol") or "SOL").upper().strip()
