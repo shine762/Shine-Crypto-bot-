@@ -234,7 +234,7 @@ class UltraQuantSpotBot:
             {"id": "home", "prefix": "H_", "name": "HOME DCA", "min_fund": 8.0, "dip": 0.20, "whale_dip": 0.35},
             {"id": "micro", "prefix": "M_", "name": "APEX VELOCITY", "min_fund": 24.0, "dip": 0.30, "whale_dip": 0.50},
             {"id": "killer2", "prefix": "K2_", "name": "QUANTUM PULSE", "min_fund": 48.0, "dip": 0.50, "whale_dip": 0.80},
-            {"id": "killer3", "prefix": "K3_", "name": "TITAN ABYSS", "min_fund": 80.0, "dip": 0.60, "whale_dip": 0.95},
+            {"id": "killer3", "prefix": "K3_", "name": "TITAN ABYSS", "min_fund": 80.0, "dip": 0.80, "whale_dip": 1.15},
             {"id": "hyper", "prefix": "HYPER_", "name": "HYPER TITAN", "min_fund": 120.0, "dip": 0.80, "whale_dip": 1.20},
             {"id": "singularity", "prefix": "SNG_", "name": "TITAN SINGULARITY", "min_fund": 168.0, "dip": 1.00, "whale_dip": 1.50},
             {"id": "k7", "prefix": "K7_", "name": "SOVEREIGN ALPHA", "min_fund": 224.0, "dip": 1.40, "whale_dip": 2.00},
@@ -1210,73 +1210,217 @@ class UltraQuantSpotBot:
 
     def get_min_order_size(self, capital=None):
         return 8.0
+
     def get_bot_slot_allocation(self, capital=None):
-        cap = float(capital if capital is not None else self.total_user_capital)
+        cap = max(0.0, float(capital if capital is not None else self.total_user_capital))
+        bot_ids = [b["id"] for b in self.bot_slot_specs]
+        counts = {bid: 0 for bid in bot_ids}
+        pools = {bid: 0.0 for bid in bot_ids}
+        trade_sizes = {bid: 0.0 for bid in bot_ids}
         if cap < 8.0:
-            return {"total_slots": 0, "trade_size": 0.0, "counts": {b["id"]: 0 for b in self.bot_slot_specs}, "active_bots": []}
-        if cap >= 288.0:
-            total_slots = 24
-            trade_size = max(8.0, round(cap / 24.0, 2))
-        else:
-            total_slots = min(24, max(1, int(cap // 8.0)))
-            trade_size = 8.0
-        active_bots = [b["id"] for b in self.bot_slot_specs if cap >= b["min_fund"]]
-        counts = {b["id"]: 0 for b in self.bot_slot_specs}
-        n = len(active_bots)
-        if n == 1:
-            counts["home"] = total_slots
-        elif n == 2:
-            counts["home"] = max(1, (total_slots + 1) // 2)
-            counts["micro"] = max(1, total_slots - counts["home"])
-        elif n == 3:
+            return {
+                "total_slots": 0,
+                "trade_size": 0.0,
+                "counts": counts,
+                "trade_sizes": trade_sizes,
+                "bot_funds": pools,
+                "active_bots": []
+            }
+
+        slot_gross_120 = (
+            [10 * i for i in range(1, 61)]
+            + [620, 640, 660, 680, 700, 720, 740, 770, 800, 830, 860, 900]
+            + [950 + 30 * i for i in range(12)]
+            + [1300 + 20 * i for i in range(12)]
+            + [1540 + 20 * i for i in range(12)]
+            + [1780 + 20 * i for i in range(12)]
+        )
+        slot_adds_80 = [round(p * 0.80, 2) for p in slot_gross_120]
+
+        rem_cap = cap
+        if cap >= 8.0:
+            counts["home"] = 1
+            pools["home"] = 8.0
+            rem_cap = round(cap - 8.0, 2)
+
+        if cap >= 24.0:
+            counts["home"], counts["micro"] = 2, 1
+            pools["home"], pools["micro"] = 16.0, 8.0
+            rem_cap = round(cap - 24.0, 2)
+        elif rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            counts["home"] += extra_s
+            pools["home"] += extra_s * 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 48.0:
             counts["home"], counts["micro"], counts["killer2"] = 2, 2, 2
-            rem = max(0, total_slots - 6)
-            for idx in range(rem):
-                counts[active_bots[idx % 3]] += 1
-        elif n == 4:
+            for bid in bot_ids[:3]:
+                pools[bid] = counts[bid] * 8.0
+            rem_cap = round(cap - 48.0, 2)
+        elif cap >= 24.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            add_order = ["micro", "home"]
+            for i in range(extra_s):
+                tb = add_order[i % len(add_order)]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 80.0:
             counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 3, 3, 2, 2
-            rem = max(0, total_slots - 10)
-            for idx in range(rem):
-                counts[active_bots[idx % 4]] += 1
-        elif n == 5:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"] = 4, 3, 3, 2
-            counts["hyper"] = max(1, min(3, total_slots - 12))
-            rem = max(0, total_slots - 12 - counts["hyper"])
-            for idx in range(rem):
-                counts[active_bots[idx % 5]] += 1
-        elif n == 6:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"] = 4, 4, 4, 3, 3
-            counts["singularity"] = max(1, total_slots - 18)
-        elif n == 7:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"] = 4, 4, 4, 3, 3, 3, 3
-        elif n == 8:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"] = 4, 4, 3, 3, 3, 3, 2, 2
-        elif n == 9:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"] = 3, 3, 3, 3, 3, 3, 2, 2, 2
-        elif n == 10:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"], counts["k10"] = 3, 3, 3, 3, 2, 2, 2, 2, 2, 2
-        elif n == 11:
-            counts["home"], counts["micro"], counts["killer2"], counts["killer3"], counts["hyper"], counts["singularity"], counts["k7"], counts["k8"], counts["k9"], counts["k10"], counts["k11"] = 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2
-        else:
-            for bid in active_bots:
-                counts[bid] = 2
-        return {"total_slots": total_slots, "trade_size": trade_size, "counts": counts, "active_bots": active_bots}
+            for bid in bot_ids[:4]:
+                pools[bid] = counts[bid] * 8.0
+            rem_cap = round(cap - 80.0, 2)
+        elif cap >= 48.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            add_order = ["home", "micro", "killer2"]
+            for i in range(extra_s):
+                tb = add_order[i % len(add_order)]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 120.0:
+            counts["hyper"] = 5
+            pools["hyper"] = 40.0
+            rem_cap = round(cap - 120.0, 2)
+        elif cap >= 80.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            for i in range(extra_s):
+                tb = bot_ids[i % 4]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 168.0:
+            counts["home"] = 4
+            counts["singularity"] = 5
+            pools["home"] = 32.0
+            pools["singularity"] = 40.0
+            rem_cap = round(cap - 168.0, 2)
+        elif cap >= 120.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            for i in range(extra_s):
+                tb = bot_ids[i % 5]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 224.0:
+            counts["home"] = 5
+            counts["micro"] = 5
+            counts["killer2"] = 3
+            counts["k7"] = 3
+            pools["home"] = 40.0
+            pools["micro"] = 40.0
+            pools["killer2"] = 24.0
+            pools["k7"] = 24.0
+            rem_cap = round(cap - 224.0, 2)
+        elif cap >= 168.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            add_order = ["home", "micro", "micro", "killer2"]
+            for i in range(extra_s):
+                tb = add_order[i % len(add_order)]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        if cap >= 288.0:
+            counts["killer2"] = 5
+            counts["killer3"] = 5
+            counts["k8"] = 3
+            pools["killer2"] = 40.0
+            pools["killer3"] = 40.0
+            pools["k8"] = 24.0
+            rem_cap = round(cap - 288.0, 2)
+        elif cap >= 224.0 and rem_cap >= 8.0:
+            extra_s = int(rem_cap // 8.0)
+            add_order = ["killer2", "killer2", "killer3", "killer3", "killer3"]
+            for i in range(extra_s):
+                tb = add_order[i % len(add_order)]
+                counts[tb] += 1
+                pools[tb] += 8.0
+            rem_cap = round(rem_cap - (extra_s * 8.0), 2)
+
+        cum_threshold = 288.0
+        for s_idx in range(9, 121):
+            add = slot_adds_80[s_idx - 1]
+            prev_t = cum_threshold
+            cum_threshold = round(cum_threshold + add, 2)
+            if cap < prev_t:
+                break
+            if s_idx <= 12:
+                unlock_bid = bot_ids[s_idx - 1]
+                surplus_bid = bot_ids[s_idx - 9]
+                if cap >= cum_threshold:
+                    counts[unlock_bid] = 3
+                    pools[unlock_bid] = 24.0
+                    pools[surplus_bid] = round(pools[surplus_bid] + (add - 24.0), 2)
+                    rem_cap = round(cap - cum_threshold, 2)
+                else:
+                    if rem_cap > 0.0:
+                        pools[surplus_bid] = round(pools[surplus_bid] + rem_cap, 2)
+                        rem_cap = 0.0
+                    break
+            else:
+                target_bid = bot_ids[(s_idx - 9) % 12]
+                take = add if cap >= cum_threshold else max(0.0, rem_cap)
+                if take > 0.0:
+                    pools[target_bid] = round(pools[target_bid] + take, 2)
+                    rem_cap = round(max(0.0, cap - cum_threshold), 2) if cap >= cum_threshold else 0.0
+                if cap < cum_threshold:
+                    break
+
+        if rem_cap > 0.0:
+            if cap > 80000.0:
+                s_idx = 121
+                while rem_cap > 0.0001:
+                    chunk = min(rem_cap, 1600.0)
+                    tb = bot_ids[(s_idx - 9) % 12]
+                    pools[tb] = round(pools[tb] + chunk, 2)
+                    rem_cap = round(rem_cap - chunk, 2)
+                    s_idx += 1
+            else:
+                pools["home"] = round(pools["home"] + rem_cap, 2)
+
+        active_bots = [b["id"] for b in self.bot_slot_specs if counts[b["id"]] > 0]
+        for bid in active_bots:
+            pools[bid] = round(pools[bid], 2)
+            trade_sizes[bid] = max(8.0, round(pools[bid] / counts[bid], 2))
+
+        total_slots = sum(counts.values())
+        return {
+            "total_slots": total_slots,
+            "trade_size": trade_sizes.get("home", 8.0),
+            "counts": counts,
+            "trade_sizes": trade_sizes,
+            "bot_funds": pools,
+            "active_bots": active_bots
+        }
+
     def get_tier_config(self, capital=None, bot_id="home"):
         cap = float(capital if capital is not None else self.total_user_capital)
         plan = self.get_bot_slot_allocation(cap)
         bot_slots = plan["counts"].get(bot_id, 0)
-        trade_size = plan["trade_size"]
-        bot_total_fund = round(bot_slots * trade_size, 2)
-        return {"slots": max(1, bot_slots), "size": trade_size, "net_fund": cap, "bot_fund": bot_total_fund, "total_slots": plan["total_slots"]}
+        trade_size = max(8.0, plan["trade_sizes"].get(bot_id, 0.0)) if bot_slots > 0 else 8.0
+        bot_total_fund = round(plan["bot_funds"].get(bot_id, bot_slots * trade_size), 2)
+        return {
+            "slots": max(1, bot_slots),
+            "size": trade_size,
+            "net_fund": cap,
+            "bot_fund": bot_total_fund,
+            "total_slots": plan["total_slots"]
+        }
+
     def check_and_trigger_fund_tiers(self):
         if self.is_paused or self.live_price <= 0 or self.whale_dump_alert:
             return
         fund = self.total_user_capital
         min_ord = self.get_min_order_size(fund)
-        req_size = max(min_ord, self.get_bot_slot_allocation(fund)["trade_size"])
         if self.usdt_balance < min_ord:
             return
-        if fund >= 8.0 and self.usdt_balance >= min(self.usdt_balance, req_size) and self.usdt_balance >= min_ord and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
+        if fund >= 8.0 and self.usdt_balance >= min_ord and len([p for p in self.active_positions if not p.get("isMacro", False)]) == 0:
             self.execute_buy(is_sub_trade=False)
         if fund >= 24.0 and self.usdt_balance >= min_ord and len(self.micro_positions) == 0:
             self.execute_micro_buy()
@@ -1284,6 +1428,14 @@ class UltraQuantSpotBot:
             self.execute_killer2_buy()
         if fund >= 80.0 and self.usdt_balance >= min_ord and len(self.killer3_positions) == 0:
             self.execute_killer3_buy()
+        if fund >= 120.0 and self.usdt_balance >= min_ord and len(self.hyper_positions) == 0:
+            self.execute_hyper_buy()
+        if fund >= 168.0 and self.usdt_balance >= min_ord and len(self.singularity_positions) == 0:
+            self.execute_singularity_buy()
+        for b in self.bot_slot_specs[6:]:
+            k_id = b["id"]
+            if fund >= b["min_fund"] and self.usdt_balance >= min_ord and len(self.vip_bot_positions.get(k_id, [])) == 0:
+                self.execute_vip_bot_buy(k_id)
 
     def fetch_onchain_registered_members(self):
         cache = self.cached_onchain_members
@@ -1969,7 +2121,7 @@ class UltraQuantSpotBot:
 
                             total_active_cost = self.invested_amount + self.macro_vault_invested
                             if self.total_user_capital > 0 and total_active_cost > (self.total_user_capital + max(0.0, self.realized_pnl) + 10.0):
-                                clean_size = max(self.get_min_order_size(), round(self.total_user_capital / 24.0, 2))
+                                clean_plan = self.get_bot_slot_allocation(self.total_user_capital)
                                 delete_ids = []
                                 upsert_rows = []
                                 kept_reg = []
@@ -2015,6 +2167,7 @@ class UltraQuantSpotBot:
                                     (self.killer3_positions, "killer3")
                                 ]
                                 for pos_grp, grp_name in clean_pairs:
+                                    clean_size = max(self.get_min_order_size(), float(clean_plan["trade_sizes"].get(grp_name, 8.0) or 8.0))
                                     for p in pos_grp:
                                         ep = float(p.get("entryPrice") or 0.0)
                                         if ep > 0:
@@ -2438,17 +2591,17 @@ class UltraQuantSpotBot:
             stop_val = max(round(p_entry * floor_mult, 2), round(p_peak * (1.0 - pb_pct), 2)) if pb_pct > 0.0 else 0.0
             return round(p_peak, 2), stop_val, stg
 
-        h_ts_h, h_ts_l, h_stg = calc_bot_ts_state(self.hyper_positions, [(0.0250, 0.0034, "STAGE_3"), (0.0165, 0.0025, "STAGE_2"), (0.0095, 0.0018, "STAGE_1")], 1.0065)
-        m_ts_h, m_ts_l, m_stg = calc_bot_ts_state(self.micro_positions, [(0.0150, 0.0022, "STAGE_3"), (0.0105, 0.0016, "STAGE_2"), (0.0070, 0.0010, "STAGE_1")], 1.0060)
-        k2_ts_h, k2_ts_l, k2_stg = calc_bot_ts_state(self.killer2_positions, [(0.0180, 0.0024, "STAGE_3"), (0.0120, 0.0018, "STAGE_2"), (0.0078, 0.0012, "STAGE_1")], 1.0065)
-        k3_ts_h, k3_ts_l, k3_stg = calc_bot_ts_state(self.killer3_positions, [(0.0215, 0.0028, "STAGE_3"), (0.0140, 0.0021, "STAGE_2"), (0.0086, 0.0015, "STAGE_1")], 1.0070)
-        sng_ts_h, sng_ts_l, sng_stg = calc_bot_ts_state(self.singularity_positions, [(0.0300, 0.0038, "STAGE_3"), (0.0200, 0.0028, "STAGE_2"), (0.0115, 0.0020, "STAGE_1")], 1.0080)
+        h_ts_h, h_ts_l, h_stg = calc_bot_ts_state(self.hyper_positions, [(0.0200, 0.0032, "STAGE_3"), (0.0120, 0.0022, "STAGE_2"), (0.0065, 0.0014, "STAGE_1")], 1.0045)
+        m_ts_h, m_ts_l, m_stg = calc_bot_ts_state(self.micro_positions, [(0.0135, 0.0022, "STAGE_3"), (0.0080, 0.0015, "STAGE_2"), (0.0045, 0.0009, "STAGE_1")], 1.0032)
+        k2_ts_h, k2_ts_l, k2_stg = calc_bot_ts_state(self.killer2_positions, [(0.0150, 0.0024, "STAGE_3"), (0.0090, 0.0017, "STAGE_2"), (0.0050, 0.0010, "STAGE_1")], 1.0035)
+        k3_ts_h, k3_ts_l, k3_stg = calc_bot_ts_state(self.killer3_positions, [(0.0170, 0.0028, "STAGE_3"), (0.0100, 0.0019, "STAGE_2"), (0.0055, 0.0012, "STAGE_1")], 1.0038)
+        sng_ts_h, sng_ts_l, sng_stg = calc_bot_ts_state(self.singularity_positions, [(0.0250, 0.0036, "STAGE_3"), (0.0150, 0.0026, "STAGE_2"), (0.0080, 0.0018, "STAGE_1")], 1.0055)
         vip_bots_payload = {}
         for idx, b in enumerate(self.bot_slot_specs[6:], start=7):
             k_id = f"k{idx}"
             k_cfg = self.get_tier_config(bot_id=k_id)
             k_pos = self.vip_bot_positions.get(k_id, [])
-            k_ts_h, k_ts_l, k_stg = calc_bot_ts_state(k_pos, [(0.0340, 0.0040, "STAGE_3"), (0.0220, 0.0030, "STAGE_2"), (0.0125, 0.0022, "STAGE_1")], 1.0085)
+            k_ts_h, k_ts_l, k_stg = calc_bot_ts_state(k_pos, [(0.0280, 0.0040, "STAGE_3"), (0.0180, 0.0028, "STAGE_2"), (0.0095, 0.0020, "STAGE_1")], 1.0065)
             vip_bots_payload[k_id] = {
                 "id": k_id,
                 "name": b["name"],
@@ -2774,6 +2927,7 @@ class UltraQuantSpotBot:
             "singularityLastRefPrice": round(self.singularity_last_ref_price, 2),
             "singularityTbActive": self.singularity_tb_active,
             "singularityTbStage": getattr(self, "singularity_tb_stage", "IDLE"),
+            "botAllocation": self.get_bot_slot_allocation(self.total_user_capital),
             "vipBots": vip_bots_payload,
             "autoLoops": user_auto_loops,
             "copySubscribers": user_copy_subs,
@@ -2893,13 +3047,14 @@ class UltraQuantSpotBot:
             return
         cfg = self.get_tier_config(bot_id="home")
         max_allowed_slots = cfg["slots"]
-        reg_open = len([p for p in self.active_positions if not p.get("isMacro", False)])
+        reg_positions = [p for p in self.active_positions if not p.get("isMacro", False)]
+        reg_open = len(reg_positions)
         if reg_open >= max_allowed_slots:
             return
         if reg_open > 0:
             if 24.0 <= self.total_user_capital < 48.0 and (reg_open + len(self.micro_positions)) >= cfg["total_slots"]:
                 return
-            current_done = self.round_trades_done.get(cur_rnd, 0)
+            current_done = len([p for p in reg_positions if p.get("round") == cur_rnd])
             if current_done >= max_allowed_slots:
                 return
         target_size = max(min_ord, cfg["size"])
@@ -2910,7 +3065,7 @@ class UltraQuantSpotBot:
                 return
         allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, max(target_size, cfg["bot_fund"]))
         if not allowed:
-            if reg_open == 0:
+            if reg_open == 0 or (self.usdt_balance >= target_size and reg_open < max_allowed_slots):
                 self.home_round_spent[cur_rnd] = round(self.home_round_spent.get(cur_rnd, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4106,16 +4261,27 @@ class UltraQuantSpotBot:
         cfg = self.get_tier_config(bot_id="hyper")
         max_allowed_slots = cfg["slots"]
 
-        if len(self.hyper_positions) >= max_allowed_slots or self.hyper_round_trades_done.get(h_round, 0) >= max_allowed_slots:
+        h_open = len(self.hyper_positions)
+        h_in_rnd = len([p for p in self.hyper_positions if p.get("round") == h_round])
+        if h_open >= max_allowed_slots or (h_open > 0 and h_in_rnd >= max_allowed_slots):
             return
 
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
+        total_pool_budget = max(min_ord, cfg["bot_fund"])
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if h_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
         borrowed_donor = 0
         is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.hyper_round_spent, self.hyper_round_borrowed, h_round, target_size, total_pool_budget)
+        allowed, borrowed_donor = self.allocate_round_budget(self.hyper_round_spent, self.hyper_round_borrowed, h_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if h_open == 0 or (self.usdt_balance >= target_size and h_open < max_allowed_slots):
+                self.hyper_round_spent[h_round] = round(self.hyper_round_spent.get(h_round, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
 
         fee = target_size * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
@@ -4255,9 +4421,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_hyper_sell(pos)
                     continue
-                pb_pct = (0.0034 if gain_pct >= 0.0250 else (0.0025 if gain_pct >= 0.0165 else (0.0018 if gain_pct >= 0.0095 else 0.0))) * t_mult
+                pb_pct = (0.0032 if gain_pct >= 0.0200 else (0.0022 if gain_pct >= 0.0120 else (0.0014 if gain_pct >= 0.0065 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0065, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0045, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_hyper_sell(pos)
@@ -4268,21 +4434,20 @@ class UltraQuantSpotBot:
             return
 
         if len(self.hyper_positions) == 0:
-            if self.hyper_last_ref_price <= 0:
-                self.hyper_last_ref_price = self.live_price
-                self.hyper_tb_active = False
-                self.hyper_tb_stage = "IDLE"
-                return
-            if not self.hyper_tb_active and self.live_price > self.hyper_last_ref_price:
-                self.hyper_last_ref_price = self.live_price
-            ref_p = float(self.hyper_last_ref_price)
-        else:
-            ref_p = min(float(p["entryPrice"]) for p in self.hyper_positions)
-            self.hyper_last_ref_price = ref_p
+            self.hyper_tb_active = False
+            self.hyper_tb_stage = "IDLE"
+            self.hyper_tb_lowest = 0.0
+            if not self.whale_dump_alert:
+                self.execute_hyper_buy()
+            return
+        ref_p = min(float(p["entryPrice"]) for p in self.hyper_positions)
+        self.hyper_last_ref_price = ref_p
 
-        req_dip = round((1.20 if self.whale_dump_alert else 0.80) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 0.80
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.hyper_tb_lowest)) if (self.hyper_tb_active and self.hyper_tb_lowest > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.hyper_tb_active and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.hyper_tb_stage = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.hyper_tb_active:
                 self.hyper_tb_active = True
@@ -4290,7 +4455,9 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.hyper_tb_lowest:
                     self.hyper_tb_lowest = self.live_price
-                if self.live_price >= (self.hyper_tb_lowest * 1.0008):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0020 if whale_caution else 0.0008
+                if self.live_price >= (self.hyper_tb_lowest * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
                     b_trig = max(round(self.live_price * 1.0045, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.hyper_tb_active = False
@@ -4320,7 +4487,7 @@ class UltraQuantSpotBot:
             reg_open = len([p for p in self.active_positions if not p.get("isMacro", False)])
             if 24.0 <= self.total_user_capital < 48.0 and (reg_open + m_open) >= cfg["total_slots"]:
                 return
-            if self.micro_round_trades_done.get(m_round, 0) >= max_allowed_slots:
+            if len([p for p in self.micro_positions if p.get("round") == m_round]) >= max_allowed_slots:
                 return
         total_pool_budget = max(min_ord, cfg["bot_fund"])
         target_size = max(min_ord, cfg["size"])
@@ -4333,7 +4500,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.micro_round_spent, self.micro_round_borrowed, m_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if m_open == 0:
+            if m_open == 0 or (self.usdt_balance >= target_size and m_open < max_allowed_slots):
                 self.micro_round_spent[m_round] = round(self.micro_round_spent.get(m_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4485,9 +4652,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_micro_sell(pos)
                     continue
-                pb_pct = (0.0022 if gain_pct >= 0.0150 else (0.0016 if gain_pct >= 0.0105 else (0.0010 if gain_pct >= 0.0070 else 0.0))) * t_mult
+                pb_pct = (0.0022 if gain_pct >= 0.0135 else (0.0015 if gain_pct >= 0.0080 else (0.0009 if gain_pct >= 0.0045 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0060, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0032, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_micro_sell(pos)
@@ -4504,9 +4671,11 @@ class UltraQuantSpotBot:
             return
         ref_p = min(float(p["entryPrice"]) for p in self.micro_positions)
         self.micro_last_ref_price = ref_p
-        req_dip = round((0.50 if self.whale_dump_alert else 0.30) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 0.30
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.micro_tb_lowest)) if (self.micro_tb_active and self.micro_tb_lowest > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.micro_tb_active and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.micro_tb_stage = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.micro_tb_active:
                 self.micro_tb_active = True
@@ -4514,9 +4683,11 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.micro_tb_lowest:
                     self.micro_tb_lowest = self.live_price
-                if self.live_price >= (self.micro_tb_lowest * 1.0005):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0018 if whale_caution else 0.0005
+                if self.live_price >= (self.micro_tb_lowest * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
-                    b_trig = max(round(self.live_price * 1.0060, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
+                    b_trig = max(round(self.live_price * 1.0035, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.micro_tb_active = False
                     self.micro_tb_stage = "IDLE"
                     self.micro_tb_lowest = 0.0
@@ -4540,7 +4711,7 @@ class UltraQuantSpotBot:
         k2_open = len(self.killer2_positions)
         if k2_open >= max_allowed_slots:
             return
-        if k2_open > 0 and self.killer2_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+        if k2_open > 0 and len([p for p in self.killer2_positions if p.get("round") == k_round]) >= max_allowed_slots:
             return
         total_pool_budget = max(min_ord, cfg["bot_fund"])
         target_size = max(min_ord, cfg["size"])
@@ -4553,7 +4724,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.killer2_round_spent, self.killer2_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if k2_open == 0:
+            if k2_open == 0 or (self.usdt_balance >= target_size and k2_open < max_allowed_slots):
                 self.killer2_round_spent[k_round] = round(self.killer2_round_spent.get(k_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4706,9 +4877,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_killer2_sell(pos)
                     continue
-                pb_pct = (0.0024 if gain_pct >= 0.0180 else (0.0018 if gain_pct >= 0.0120 else (0.0012 if gain_pct >= 0.0078 else 0.0))) * t_mult
+                pb_pct = (0.0024 if gain_pct >= 0.0150 else (0.0017 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0065, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0035, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_killer2_sell(pos)
@@ -4727,9 +4898,11 @@ class UltraQuantSpotBot:
             return
         ref_p = min(float(p["entryPrice"]) for p in self.killer2_positions)
         self.killer2_last_ref_price = ref_p
-        req_dip = round((0.80 if self.whale_dump_alert else 0.50) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 0.50
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.killer2_tb_lowest)) if (self.killer2_tb_active and self.killer2_tb_lowest > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.killer2_tb_active and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.killer2_tb_stage = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.killer2_tb_active:
                 self.killer2_tb_active = True
@@ -4737,9 +4910,11 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.killer2_tb_lowest:
                     self.killer2_tb_lowest = self.live_price
-                if self.live_price >= (self.killer2_tb_lowest * 1.0006):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0019 if whale_caution else 0.0006
+                if self.live_price >= (self.killer2_tb_lowest * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
-                    b_trig = max(round(self.live_price * 1.0065, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
+                    b_trig = max(round(self.live_price * 1.0038, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.killer2_tb_active = False
                     self.killer2_tb_stage = "IDLE"
                     self.killer2_tb_lowest = 0.0
@@ -4763,7 +4938,7 @@ class UltraQuantSpotBot:
         k3_open = len(self.killer3_positions)
         if k3_open >= max_allowed_slots:
             return
-        if k3_open > 0 and self.killer3_round_trades_done.get(k_round, 0) >= max_allowed_slots:
+        if k3_open > 0 and len([p for p in self.killer3_positions if p.get("round") == k_round]) >= max_allowed_slots:
             return
         total_pool_budget = max(min_ord, cfg["bot_fund"])
         target_size = max(min_ord, cfg["size"])
@@ -4776,7 +4951,7 @@ class UltraQuantSpotBot:
         is_macro_hold = False
         allowed, borrowed_donor = self.allocate_round_budget(self.killer3_round_spent, self.killer3_round_borrowed, k_round, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            if k3_open == 0:
+            if k3_open == 0 or (self.usdt_balance >= target_size and k3_open < max_allowed_slots):
                 self.killer3_round_spent[k_round] = round(self.killer3_round_spent.get(k_round, 0.0) + target_size, 2)
                 borrowed_donor = 0
             else:
@@ -4929,9 +5104,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_killer3_sell(pos)
                     continue
-                pb_pct = (0.0028 if gain_pct >= 0.0215 else (0.0021 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0086 else 0.0))) * t_mult
+                pb_pct = (0.0028 if gain_pct >= 0.0170 else (0.0019 if gain_pct >= 0.0100 else (0.0012 if gain_pct >= 0.0055 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0070, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0038, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_killer3_sell(pos)
@@ -4950,9 +5125,11 @@ class UltraQuantSpotBot:
             return
         ref_p = min(float(p["entryPrice"]) for p in self.killer3_positions)
         self.killer3_last_ref_price = ref_p
-        req_dip = round((0.95 if self.whale_dump_alert else 0.60) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 0.80
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.killer3_tb_lowest)) if (self.killer3_tb_active and self.killer3_tb_lowest > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.killer3_tb_active and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.killer3_tb_stage = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.killer3_tb_active:
                 self.killer3_tb_active = True
@@ -4960,9 +5137,11 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.killer3_tb_lowest:
                     self.killer3_tb_lowest = self.live_price
-                if self.live_price >= (self.killer3_tb_lowest * 1.0007):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0020 if whale_caution else 0.0007
+                if self.live_price >= (self.killer3_tb_lowest * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
-                    b_trig = max(round(self.live_price * 1.0070, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
+                    b_trig = max(round(self.live_price * 1.0042, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.killer3_tb_active = False
                     self.killer3_tb_stage = "IDLE"
                     self.killer3_tb_lowest = 0.0
@@ -4983,16 +5162,27 @@ class UltraQuantSpotBot:
         cfg = self.get_tier_config(bot_id="singularity")
         allowed_slots = cfg["slots"]
 
-        if len(self.singularity_positions) >= allowed_slots or self.singularity_round_trades_done.get(cur_rnd, 0) >= allowed_slots:
+        sng_open = len(self.singularity_positions)
+        sng_in_rnd = len([p for p in self.singularity_positions if p.get("round") == cur_rnd])
+        if sng_open >= allowed_slots or (sng_open > 0 and sng_in_rnd >= allowed_slots):
             return
 
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
+        total_pool_budget = max(min_ord, cfg["bot_fund"])
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if sng_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
         borrowed_donor_round = 0
         is_macro_vault_hold = False
-        allowed, borrowed_donor_round = self.allocate_round_budget(self.singularity_round_spent, self.singularity_round_borrowed, cur_rnd, target_size, total_pool_budget)
+        allowed, borrowed_donor_round = self.allocate_round_budget(self.singularity_round_spent, self.singularity_round_borrowed, cur_rnd, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if sng_open == 0 or (self.usdt_balance >= target_size and sng_open < allowed_slots):
+                self.singularity_round_spent[cur_rnd] = round(self.singularity_round_spent.get(cur_rnd, 0.0) + target_size, 2)
+                borrowed_donor_round = 0
+            else:
+                return
 
         fee = target_size * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
@@ -5139,9 +5329,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_singularity_sell(pos)
                     continue
-                pb_pct = (0.0038 if gain_pct >= 0.0300 else (0.0028 if gain_pct >= 0.0200 else (0.0020 if gain_pct >= 0.0115 else 0.0))) * t_mult
+                pb_pct = (0.0036 if gain_pct >= 0.0250 else (0.0026 if gain_pct >= 0.0150 else (0.0018 if gain_pct >= 0.0080 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0080, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0055, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_singularity_sell(pos)
@@ -5152,21 +5342,20 @@ class UltraQuantSpotBot:
             return
 
         if len(self.singularity_positions) == 0:
-            if self.singularity_last_ref_price <= 0:
-                self.singularity_last_ref_price = self.live_price
-                self.singularity_tb_active = False
-                self.singularity_tb_stage = "IDLE"
-                return
-            if not self.singularity_tb_active and self.live_price > self.singularity_last_ref_price:
-                self.singularity_last_ref_price = self.live_price
-            ref_p = float(self.singularity_last_ref_price)
-        else:
-            ref_p = min(float(p["entryPrice"]) for p in self.singularity_positions)
-            self.singularity_last_ref_price = ref_p
+            self.singularity_tb_active = False
+            self.singularity_tb_stage = "IDLE"
+            self.singularity_tb_lowest = 0.0
+            if not self.whale_dump_alert:
+                self.execute_singularity_buy()
+            return
+        ref_p = min(float(p["entryPrice"]) for p in self.singularity_positions)
+        self.singularity_last_ref_price = ref_p
 
-        req_dip = round((1.50 if self.whale_dump_alert else 1.00) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 1.00
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.singularity_tb_lowest)) if (self.singularity_tb_active and self.singularity_tb_lowest > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.singularity_tb_active and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.singularity_tb_stage = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.singularity_tb_active:
                 self.singularity_tb_active = True
@@ -5174,9 +5363,11 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.singularity_tb_lowest:
                     self.singularity_tb_lowest = self.live_price
-                if self.live_price >= (self.singularity_tb_lowest * 1.0010):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0022 if whale_caution else 0.0010
+                if self.live_price >= (self.singularity_tb_lowest * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
-                    b_trig = max(round(self.live_price * 1.0050, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
+                    b_trig = max(round(self.live_price * 1.0055, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.singularity_tb_active = False
                     self.singularity_tb_stage = "IDLE"
                     self.singularity_tb_lowest = 0.0
@@ -5205,13 +5396,24 @@ class UltraQuantSpotBot:
         cfg = self.get_tier_config(bot_id=k_id)
         allowed_slots = cfg["slots"]
         pos_list = self.vip_bot_positions[k_id]
-        if len(pos_list) >= allowed_slots or self.vip_bot_round_trades_done[k_id].get(cur_rnd, 0) >= allowed_slots:
+        v_open = len(pos_list)
+        v_in_rnd = len([p for p in pos_list if p.get("round") == cur_rnd])
+        if v_open >= allowed_slots or (v_open > 0 and v_in_rnd >= allowed_slots):
             return
         total_pool_budget = max(cfg["bot_fund"], round(cfg["size"] * allowed_slots, 2))
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        allowed, borrowed_donor = self.allocate_round_budget(self.vip_bot_round_spent[k_id], self.vip_bot_round_borrowed[k_id], cur_rnd, target_size, total_pool_budget)
+        target_size = max(min_ord, cfg["size"])
+        if self.usdt_balance < target_size:
+            if v_open == 0 and self.usdt_balance >= min_ord:
+                target_size = round(self.usdt_balance, 2)
+            else:
+                return
+        allowed, borrowed_donor = self.allocate_round_budget(self.vip_bot_round_spent[k_id], self.vip_bot_round_borrowed[k_id], cur_rnd, target_size, max(target_size, total_pool_budget))
         if not allowed:
-            return
+            if v_open == 0 or (self.usdt_balance >= target_size and v_open < allowed_slots):
+                self.vip_bot_round_spent[k_id][cur_rnd] = round(self.vip_bot_round_spent[k_id].get(cur_rnd, 0.0) + target_size, 2)
+                borrowed_donor = 0
+            else:
+                return
         fee = target_size * self.taker_fee_pct
         self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
         asyncio.create_task(self.dispatch_dex_swap(True, target_size, max(0.0, fee - (target_size * self.dex_actual_fee_pct))))
@@ -5357,9 +5559,9 @@ class UltraQuantSpotBot:
                     if current_p <= pos["ts_low"]:
                         self.execute_vip_bot_sell(k_id, pos)
                     continue
-                pb_pct = (0.0040 if gain_pct >= 0.0340 else (0.0030 if gain_pct >= 0.0220 else (0.0022 if gain_pct >= 0.0125 else 0.0))) * t_mult
+                pb_pct = (0.0040 if gain_pct >= 0.0280 else (0.0028 if gain_pct >= 0.0180 else (0.0020 if gain_pct >= 0.0095 else 0.0))) * t_mult
                 if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0085, 2), round(peak * (1.0 - pb_pct), 2))
+                    stop_lvl = max(round(entry_p * 1.0065, 2), round(peak * (1.0 - pb_pct), 2))
                     pos["ts_low"] = max(float(pos.get("ts_low", 0.0)), stop_lvl)
                     if current_p <= pos["ts_low"]:
                         self.execute_vip_bot_sell(k_id, pos)
@@ -5371,23 +5573,20 @@ class UltraQuantSpotBot:
             return
 
         if len(pos_list) == 0:
-            cur_ref = float(self.vip_bot_last_ref_price.get(k_id, 0.0) or 0.0)
-            if cur_ref <= 0:
-                self.vip_bot_last_ref_price[k_id] = self.live_price
-                self.vip_bot_tb_active[k_id] = False
-                self.vip_bot_tb_stage[k_id] = "IDLE"
-                return
-            if not self.vip_bot_tb_active.get(k_id, False) and self.live_price > cur_ref:
-                cur_ref = self.live_price
-                self.vip_bot_last_ref_price[k_id] = cur_ref
-            ref_p = cur_ref
-        else:
-            ref_p = min(float(p["entryPrice"]) for p in pos_list)
-            self.vip_bot_last_ref_price[k_id] = ref_p
+            self.vip_bot_tb_active[k_id] = False
+            self.vip_bot_tb_stage[k_id] = "IDLE"
+            self.vip_bot_tb_lowest[k_id] = 0.0
+            if not self.whale_dump_alert:
+                self.execute_vip_bot_buy(k_id)
+            return
+        ref_p = min(float(p["entryPrice"]) for p in pos_list)
+        self.vip_bot_last_ref_price[k_id] = ref_p
 
-        req_dip = round((spec["whale_dip"] if self.whale_dump_alert else spec["dip"]) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = float(spec["dip"])
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((ref_p - min(self.live_price, self.vip_bot_tb_lowest.get(k_id, self.live_price))) if (self.vip_bot_tb_active.get(k_id, False) and self.vip_bot_tb_lowest.get(k_id, 0.0) > 0 and self.live_price < ref_p) else (ref_p - self.live_price), 4)
-        if dip_usd >= req_dip:
+        if dip_usd >= req_dip or (self.vip_bot_tb_active.get(k_id, False) and self.live_price <= (ref_p - (base_dip * 0.35))):
             self.vip_bot_tb_stage[k_id] = "STAGE_3" if dip_usd >= (req_dip * 2.5) else ("STAGE_2" if dip_usd >= (req_dip * 1.6) else "STAGE_1")
             if not self.vip_bot_tb_active.get(k_id, False):
                 self.vip_bot_tb_active[k_id] = True
@@ -5395,9 +5594,11 @@ class UltraQuantSpotBot:
             else:
                 if self.live_price < self.vip_bot_tb_lowest.get(k_id, self.live_price):
                     self.vip_bot_tb_lowest[k_id] = self.live_price
-                if self.live_price >= (self.vip_bot_tb_lowest[k_id] * 1.0010):
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                req_bounce_pct = 0.0022 if whale_caution else 0.0010
+                if self.live_price >= (self.vip_bot_tb_lowest[k_id] * (1.0 + req_bounce_pct)):
                     is_opp = dip_usd >= (req_dip * 2.0)
-                    b_trig = max(round(self.live_price * 1.0055, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
+                    b_trig = max(round(self.live_price * 1.0065, 2), round(ref_p - req_dip, 2)) if is_opp else 0.0
                     self.vip_bot_tb_active[k_id] = False
                     self.vip_bot_tb_stage[k_id] = "IDLE"
                     self.vip_bot_tb_lowest[k_id] = 0.0
@@ -6285,9 +6486,11 @@ class UltraQuantSpotBot:
                 self.execute_buy(is_sub_trade=False, escalate_round=False)
             return
         last_entry = min(float(p["entryPrice"]) for p in regular_positions)
-        req_dip = round((0.35 if self.whale_dump_alert else 0.20) * getattr(self, "quant_dip_mult", 1.0), 3)
+        base_dip = 0.20
+        dip_mult = 0.85 if (getattr(self, "quant_rsi", 50.0) <= 32.0 or getattr(self, "orderbook_bid_ratio", 50.0) >= 65.0) else (1.10 if getattr(self, "quant_rsi", 50.0) >= 72.0 else 1.0)
+        req_dip = round(base_dip * dip_mult, 3)
         dip_usd = round((last_entry - min(self.live_price, self.tb_lowest_price)) if (self.tb_active and self.tb_lowest_price > 0 and self.live_price < last_entry) else (last_entry - self.live_price), 4)
-        if len(regular_positions) >= cfg["slots"] or dip_usd < req_dip:
+        if len(regular_positions) >= cfg["slots"] or (not self.tb_active and dip_usd < req_dip) or (self.tb_active and self.live_price > (last_entry - (base_dip * 0.35))):
             self.tb_active = False
             self.tb_stage = "IDLE"
         else:
@@ -6298,7 +6501,8 @@ class UltraQuantSpotBot:
                 if self.live_price < self.tb_lowest_price:
                     self.tb_lowest_price = self.live_price
                 self.tb_stage = "STAGE_3" if dip_usd >= req_dip * 2.5 else ("STAGE_2" if dip_usd >= req_dip * 1.6 else "STAGE_1")
-                required_bounce_pct = 0.0005
+                whale_caution = bool(self.whale_dump_alert or getattr(self, "whale_fast_ratio", 50.0) <= 34.0)
+                required_bounce_pct = 0.0018 if whale_caution else 0.0005
                 bounce_target = self.tb_lowest_price * (1.0 + required_bounce_pct)
                 if self.live_price >= bounce_target:
                     prev_ref = float(last_entry)
@@ -6310,7 +6514,7 @@ class UltraQuantSpotBot:
                         if len(self.active_positions) > active_count and (prev_ref - self.live_price) >= (req_dip * 2.0):
                             newest = self.active_positions[-1]
                             newest["isDipOpportunity"] = True
-                            newest["bounceTriggerPrice"] = max(round(float(newest["entryPrice"]) * 1.0055, 2), round(prev_ref - req_dip, 2))
+                            newest["bounceTriggerPrice"] = max(round(float(newest["entryPrice"]) * 1.0035, 2), round(prev_ref - req_dip, 2))
                         return
         regular_positions = [p for p in self.active_positions if not p.get("isMacro", False)]
         any_ts_active = False
@@ -6338,15 +6542,15 @@ class UltraQuantSpotBot:
                         if current_p <= pos["ts_low"]:
                             self.execute_sell_individual(pos)
                             break
-                    continue
-                if gain_pct >= 0.0140:
+                        continue
+                if gain_pct >= 0.0125:
                     pb_pct = 0.0020 * t_mult
                     pos_stg = "STAGE_3"
-                elif gain_pct >= 0.0095:
+                elif gain_pct >= 0.0075:
                     pb_pct = 0.0014 * t_mult
                     pos_stg = "STAGE_2"
-                elif gain_pct >= 0.0065:
-                    pb_pct = 0.0009 * t_mult
+                elif gain_pct >= 0.0042:
+                    pb_pct = 0.0008 * t_mult
                     pos_stg = "STAGE_1"
                 else:
                     pb_pct = 0.0
@@ -6356,7 +6560,7 @@ class UltraQuantSpotBot:
                     if stage_rank[pos_stg] > stage_rank[best_ts_stage]:
                         best_ts_stage = pos_stg
                     calc_stop = round(peak * (1.0 - pb_pct), 2)
-                    min_allowed_stop = round(entry_p * 1.0055, 2)
+                    min_allowed_stop = round(entry_p * 1.0030, 2)
                     if calc_stop < min_allowed_stop:
                         calc_stop = min_allowed_stop
                     if "ts_low" not in pos or calc_stop > float(pos.get("ts_low", 0.0)):
