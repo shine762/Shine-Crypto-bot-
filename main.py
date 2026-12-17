@@ -208,7 +208,8 @@ class UltraQuantSpotBot:
         self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
         self.bsc_pancake_v2_router = os.environ.get("BSC_PANCAKE_V2_ROUTER", DEFAULT_ROUTER_V2_ADDR)
         self.bsc_pancake_quoter = os.environ.get("BSC_PANCAKE_QUOTER", DEFAULT_QUOTER_V2_ADDR)
-        self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
+        self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0, "join_iso_map": {}}
+        self.cached_onchain_slots = {"rows": [], "ts": 0.0, "total_users": 0}
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
         self.pending_dex_prompts = []
@@ -1516,6 +1517,10 @@ class UltraQuantSpotBot:
                                 up_addr = ("0x" + raw_bytes[44:64].hex()).lower()
                                 if up_addr != "0x0000000000000000000000000000000000000000":
                                     cache["upline_map"][addr] = up_addr
+                                if len(raw_bytes) >= 128:
+                                    jd_sec = int.from_bytes(raw_bytes[96:128], "big")
+                                    if jd_sec > 0:
+                                        cache.setdefault("join_iso_map", {})[addr] = datetime.fromtimestamp(jd_sec, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
                     except Exception:
                         pass
                 contiguous_id = 0
@@ -1530,6 +1535,126 @@ class UltraQuantSpotBot:
             except Exception:
                 continue
         return cache
+
+    def get_prog_slot_cost(self, prog_code, lvl_num):
+        p_map = {"V1": 1, "Q2": 2, "T3": 3, "S4": 4, "G5": 5, "N6": 6, "A7": 7, "C8": 8, "S9": 9, "K10": 10}
+        p_num = p_map.get(str(prog_code).upper(), 1)
+        lvl = max(1, min(12, int(lvl_num)))
+        if p_num <= 5:
+            return float((p_num - 1) * 120 + lvl * 10)
+        if p_num == 6:
+            return float([620, 640, 660, 680, 700, 720, 740, 770, 800, 830, 860, 900][lvl - 1])
+        if p_num == 7:
+            return float(950 + (lvl - 1) * 30)
+        if p_num == 8:
+            return float(1300 + (lvl - 1) * 20)
+        if p_num == 9:
+            return float(1540 + (lvl - 1) * 20)
+        return float(1780 + (lvl - 1) * 20)
+
+    def fetch_onchain_all_slots(self, force_refresh=False):
+        now_ts = time.time()
+        sc = getattr(self, "cached_onchain_slots", None)
+        if not isinstance(sc, dict):
+            sc = {"rows": [], "ts": 0.0, "total_users": 0}
+            self.cached_onchain_slots = sc
+        onchain_info = self.fetch_onchain_registered_members()
+        tot_u = int(onchain_info.get("total_users", 0))
+        if (not force_refresh) and sc.get("rows") and (now_ts - float(sc.get("ts") or 0.0) < 25.0) and int(sc.get("total_users", 0)) == tot_u:
+            return list(sc["rows"])
+        if not Web3.is_address(self.shine_core_address):
+            return list(sc.get("rows") or [])
+        id_to_wallet = onchain_info.get("id_to_wallet") or {}
+        join_iso_map = onchain_info.get("join_iso_map") or {}
+        non_root = sorted({str(addr).lower() for uid, addr in id_to_wallet.items() if int(uid) > 1 and str(addr).lower() != self.root_owner_address})
+        if not non_root:
+            for a in (onchain_info.get("wallets") or set()):
+                al = str(a).lower()
+                if al and al != self.root_owner_address:
+                    non_root.append(al)
+        if not non_root:
+            return list(sc.get("rows") or [])
+        core_abi = [
+            {"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "uint8", "name": "_program", "type": "uint8"}, {"internalType": "uint8", "name": "_level", "type": "uint8"}], "name": "isUserLevelActive", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}
+        ]
+        mc_abi = [
+            {"inputs": [{"components": [{"internalType": "address", "name": "target", "type": "address"}, {"internalType": "bool", "name": "allowFailure", "type": "bool"}, {"internalType": "bytes", "name": "callData", "type": "bytes"}], "internalType": "struct Multicall3.Call3[]", "name": "calls", "type": "tuple[]"}], "name": "aggregate3", "outputs": [{"components": [{"internalType": "bool", "name": "success", "type": "bool"}, {"internalType": "bytes", "name": "returnData", "type": "bytes"}], "internalType": "struct Multicall3.Result[]", "name": "returnData", "type": "tuple[]"}], "stateMutability": "payable", "type": "function"}
+        ]
+        rpc_clients = []
+        if w3_deploy:
+            rpc_clients.append(w3_deploy)
+        fb_urls = [
+            "https://bsc-dataseed.binance.org/",
+            "https://bsc-rpc.publicnode.com"
+        ] if IS_MAINNET else [
+            "https://bsc-testnet-rpc.publicnode.com",
+            "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
+            "https://data-seed-prebsc-2-s1.bnbchain.org:8545"
+        ]
+        for u in fb_urls:
+            try:
+                rpc_clients.append(Web3(Web3.HTTPProvider(u, request_kwargs={"timeout": 8})))
+            except Exception:
+                pass
+        core_cs = Web3.to_checksum_address(self.shine_core_address)
+        mc_cs = Web3.to_checksum_address(MULTICALL3_ADDRESS)
+        prog_list = ["V1", "Q2", "T3", "S4", "G5", "N6", "A7", "C8", "S9", "K10"]
+        default_iso = str(self.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
+        detected = {}
+        for w_low in non_root:
+            detected[f"{w_low}_V1_1"] = {
+                "wallet_address": w_low,
+                "program": "V1",
+                "level": 1,
+                "cost": 10.0,
+                "activated_at": join_iso_map.get(w_low) or default_iso
+            }
+        call_specs = []
+        for w_low in non_root:
+            w_cs = Web3.to_checksum_address(w_low)
+            for p_idx, p_name in enumerate(prog_list, start=1):
+                for l_idx in range(12):
+                    if p_name == "V1" and l_idx == 0:
+                        continue
+                    call_specs.append((w_low, w_cs, p_name, p_idx, l_idx, l_idx + 1))
+        for client in rpc_clients:
+            try:
+                core = client.eth.contract(address=core_cs, abi=core_abi)
+                mc = client.eth.contract(address=mc_cs, abi=mc_abi)
+                all_chunks_ok = True
+                for i in range(0, len(call_specs), 100):
+                    chunk = call_specs[i:i + 100]
+                    m_calls = [(core_cs, True, core.encode_abi("isUserLevelActive", [c[1], c[3], c[4]])) for c in chunk]
+                    try:
+                        res_list = mc.functions.aggregate3(m_calls).call()
+                        for spec, (ok, raw_b) in zip(chunk, res_list):
+                            if ok and len(raw_b) >= 32 and int.from_bytes(raw_b[-32:], "big") != 0:
+                                w_low, _, p_name, _, _, lvl_num = spec
+                                sk = f"{w_low}_{p_name}_{lvl_num}"
+                                detected[sk] = {
+                                    "wallet_address": w_low,
+                                    "program": p_name,
+                                    "level": lvl_num,
+                                    "cost": self.get_prog_slot_cost(p_name, lvl_num),
+                                    "activated_at": join_iso_map.get(w_low) or default_iso
+                                }
+                    except Exception:
+                        all_chunks_ok = False
+                if all_chunks_ok:
+                    rows = list(detected.values())
+                    sc["rows"] = rows
+                    sc["ts"] = time.time()
+                    sc["total_users"] = tot_u
+                    return rows
+            except Exception:
+                continue
+        rows = list(detected.values())
+        if len(rows) >= len(sc.get("rows") or []):
+            sc["rows"] = rows
+            sc["ts"] = time.time()
+            sc["total_users"] = tot_u
+            return rows
+        return list(sc.get("rows") or rows)
 
     async def fetch_all_supabase_rows(self, session, base_url):
         all_rows = []
@@ -1564,7 +1689,7 @@ class UltraQuantSpotBot:
                 self.hyper_pool_users = cnt
                 self.singularity_users = cnt
             onchain_wallets = onchain_info.get("wallets") or set()
-            slot_rows = await self.fetch_all_supabase_rows(session, f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at")
+            slot_rows = await asyncio.to_thread(self.fetch_onchain_all_slots)
             if isinstance(slot_rows, list):
                 unique_slots = {}
                 onchain_complete = int(onchain_info.get("total_users", 0)) > 0 and len(onchain_wallets) >= int(onchain_info.get("total_users", 0))
@@ -1572,12 +1697,13 @@ class UltraQuantSpotBot:
                     w_addr = str(s.get("wallet_address") or "").lower().strip()
                     if not w_addr or w_addr == root_owner_lower:
                         continue
-                    act_at = str(s.get("activated_at") or "")
-                    if act_at and act_at[:19] < cutoff_prefix:
-                        continue
                     if onchain_complete and w_addr not in onchain_wallets:
                         continue
-                    s_key = f"{w_addr}_{s.get('program')}_{s.get('level')}"
+                    prog_l = f"{s.get('program')}_{s.get('level')}"
+                    ep_c = (getattr(self, "user_claim_epochs", {}) or {}).get(w_addr) or {}
+                    if ep_c.get("principalReset") and prog_l in (ep_c.get("claimedSlotKeys") or []):
+                        continue
+                    s_key = f"{w_addr}_{prog_l}"
                     unique_slots[s_key] = float(s.get("cost") or 0.0)
                 total_slot_cost = sum(unique_slots.values())
                 return round(total_slot_cost * 0.80, 2)
@@ -1749,7 +1875,12 @@ class UltraQuantSpotBot:
                                     try:
                                         ep_data = json.loads(lbl_raw) if lbl_raw.startswith("{") else {}
                                         if w_ep and ep_data.get("epochIso"):
-                                            self.user_claim_epochs[w_ep] = {"epochIso": str(ep_data.get("epochIso"))[:19], "baseUserEarned": float(ep_data.get("baseUserEarned") or 0.0)}
+                                            self.user_claim_epochs[w_ep] = {
+                                                "epochIso": str(ep_data.get("epochIso"))[:19],
+                                                "baseUserEarned": float(ep_data.get("baseUserEarned") or 0.0),
+                                                "principalReset": bool(ep_data.get("principalReset", False)),
+                                                "claimedSlotKeys": list(ep_data.get("claimedSlotKeys") or []),
+                                            }
                                     except Exception:
                                         pass
                                     continue
@@ -7118,22 +7249,21 @@ async def get_principal_claim_preview(wallet: str):
     w_low = w_raw.lower()
     if w_low == bot.root_owner_address:
         return {"success": True, "wallet": w_low, "releasableUsd": 0.0, "v1LockedUsd": 8.0, "lossAdjustmentUsd": 0.0, "netPayoutUsdt": 0.0, "resetSlotsCount": 0}
-    cutoff_prefix = str(bot.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
-    async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-        all_slot_rows = await bot.fetch_all_supabase_rows(session, f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at")
+    all_slot_rows = await asyncio.to_thread(bot.fetch_onchain_all_slots)
     all_uniq = {}
     user_slots = {}
     for r in (all_slot_rows or []):
         rw = str(r.get("wallet_address") or "").lower().strip()
-        act_at = str(r.get("activated_at") or "")
-        if act_at and act_at[:19] < cutoff_prefix:
+        prog_l = f"{r.get('program')}_{r.get('level')}"
+        ep_c = (bot.user_claim_epochs or {}).get(rw) or {}
+        if ep_c.get("principalReset") and prog_l in (ep_c.get("claimedSlotKeys") or []):
             continue
-        sk = f"{rw}_{r.get('program')}_{r.get('level')}"
+        sk = f"{rw}_{prog_l}"
         c_val = float(r.get("cost") or 0.0)
         if rw and rw != bot.root_owner_address:
             all_uniq[sk] = c_val
         if rw == w_low:
-            user_slots[f"{r.get('program')}_{r.get('level')}"] = c_val
+            user_slots[prog_l] = c_val
     releasable = sum(c * 0.80 for k, c in user_slots.items() if k != "V1_1")
     v1_locked = 8.0 if "V1_1" in user_slots else 0.0
     user_total_cap = releasable + v1_locked
@@ -7258,15 +7388,26 @@ async def confirm_principal_claim(request: Request):
                         rem_to_close = 0.0
             asyncio.create_task(bot.dispatch_dex_swap(False, open_close_sol, 0.0))
             bot.sync_portfolio_totals()
-        prev_base = float((bot.user_claim_epochs.get(w_low) or {}).get("baseUserEarned") or 0.0)
-        ep_obj = {"epochIso": datetime.now(timezone.utc).isoformat()[:19], "baseUserEarned": round(max(prev_base, claimed_usd), 6)}
+        prev_ep = bot.user_claim_epochs.get(w_low) or {}
+        prev_base = float(prev_ep.get("baseUserEarned") or 0.0)
+        cur_slots = await asyncio.to_thread(bot.fetch_onchain_all_slots)
+        claimed_keys = sorted(set(list(prev_ep.get("claimedSlotKeys") or []) + [
+            f"{s.get('program')}_{s.get('level')}"
+            for s in (cur_slots or [])
+            if str(s.get("wallet_address") or "").lower() == w_low and f"{s.get('program')}_{s.get('level')}" != "V1_1"
+        ]))
+        ep_obj = {
+            "epochIso": datetime.now(timezone.utc).isoformat()[:19],
+            "baseUserEarned": round(max(prev_base, claimed_usd), 6),
+            "principalReset": True,
+            "claimedSlotKeys": claimed_keys,
+        }
         bot.user_claim_epochs[w_low] = ep_obj
+        if hasattr(bot, "cached_onchain_slots"):
+            bot.cached_onchain_slots["ts"] = 0.0
         ep_row = {"id": f"CLAIM_EPOCH_{w_low}", "round": 0, "sub_trade": 0, "label": json.dumps(ep_obj), "entry_price": 0.0, "sol_amount": 0.0, "invested": 0.0, "is_macro": False, "target_price": 0.0}
         async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
             await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=ep_row)
-            for prog_del in ["Q2", "T3", "S4", "G5", "N6", "A7", "C8", "S9", "K10"]:
-                await session.delete(f"{SUPABASE_URL}/rest/v1/user_activated_slots?wallet_address=eq.{w_low}&program=eq.{prog_del}")
-            await session.delete(f"{SUPABASE_URL}/rest/v1/user_activated_slots?wallet_address=eq.{w_low}&program=eq.V1&level=gt.1")
             real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
         if real_slots_cap is not None:
             bot.total_user_capital = round(real_slots_cap + bot.owner_real_capital, 2)
@@ -7299,50 +7440,42 @@ async def create_claim_voucher(request: Request):
         direct_wallets = {dw for dw, up in upline_map.items() if up == w_lower and dw != w_lower}
         cutoff_prefix = str(bot.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
 
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            all_slot_rows = await bot.fetch_all_supabase_rows(session, f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at")
-            if all_slot_rows is None:
-                all_slot_rows = []
-            if not direct_wallets:
-                async with session.get(f"{SUPABASE_URL}/rest/v1/shine_members?upline_address=eq.{w_lower}&select=wallet_address") as resp_m:
-                    direct_rows = await resp_m.json() if resp_m.status == 200 else []
-                    if isinstance(direct_rows, list):
-                        for dm in direct_rows:
-                            dw = str(dm.get("wallet_address") or "").lower().strip()
-                            if dw and dw != w_lower:
-                                direct_wallets.add(dw)
-
-            user_uniq = {}
-            team_uniq = {}
-            all_uniq = {}
-            v1_l4_eligible = {bot.root_owner_address}
-            user_join_iso = cutoff_prefix
-            team_join_iso = cutoff_prefix
-            if isinstance(all_slot_rows, list):
-                for r in all_slot_rows:
-                    rw = str(r.get("wallet_address") or "").lower().strip()
-                    act_at = str(r.get("activated_at") or "")
-                    if act_at and act_at[:19] < cutoff_prefix:
-                        continue
-                    if onchain_wallets and rw not in onchain_wallets:
-                        continue
-                    sk = f"{rw}_{r.get('program')}_{r.get('level')}"
-                    c_val = float(r.get("cost") or 0.0)
-                    if str(r.get("program")) == "V1" and int(r.get("level") or 0) == 4:
-                        v1_l4_eligible.add(rw)
-                    if rw and rw != bot.root_owner_address:
-                        all_uniq[sk] = c_val
-                    if rw == w_lower:
-                        user_uniq[sk] = c_val
-                        if act_at and (user_join_iso == cutoff_prefix or act_at[:19] < user_join_iso):
-                            user_join_iso = act_at[:19]
-                    elif rw in direct_wallets:
-                        team_uniq[sk] = c_val
-                        if act_at and (team_join_iso == cutoff_prefix or act_at[:19] < team_join_iso):
-                            team_join_iso = act_at[:19]
-            user_slot_cost = sum(user_uniq.values())
-            direct_team_cost = sum(team_uniq.values())
-            all_real_cap = round((sum(all_uniq.values()) * 0.80) + bot.owner_real_capital, 2)
+        all_slot_rows = await asyncio.to_thread(bot.fetch_onchain_all_slots)
+        if all_slot_rows is None:
+            all_slot_rows = []
+        user_uniq = {}
+        team_uniq = {}
+        all_uniq = {}
+        v1_l4_eligible = {bot.root_owner_address}
+        user_join_iso = cutoff_prefix
+        team_join_iso = cutoff_prefix
+        if isinstance(all_slot_rows, list):
+            for r in all_slot_rows:
+                rw = str(r.get("wallet_address") or "").lower().strip()
+                act_at = str(r.get("activated_at") or "")
+                if onchain_wallets and rw not in onchain_wallets:
+                    continue
+                prog_l = f"{r.get('program')}_{r.get('level')}"
+                ep_c = (bot.user_claim_epochs or {}).get(rw) or {}
+                if ep_c.get("principalReset") and prog_l in (ep_c.get("claimedSlotKeys") or []):
+                    continue
+                sk = f"{rw}_{prog_l}"
+                c_val = float(r.get("cost") or 0.0)
+                if str(r.get("program")) == "V1" and int(r.get("level") or 0) == 4:
+                    v1_l4_eligible.add(rw)
+                if rw and rw != bot.root_owner_address:
+                    all_uniq[sk] = c_val
+                if rw == w_lower:
+                    user_uniq[sk] = c_val
+                    if act_at and (user_join_iso == cutoff_prefix or act_at[:19] < user_join_iso):
+                        user_join_iso = act_at[:19]
+                elif rw in direct_wallets:
+                    team_uniq[sk] = c_val
+                    if act_at and (team_join_iso == cutoff_prefix or act_at[:19] < team_join_iso):
+                        team_join_iso = act_at[:19]
+        user_slot_cost = sum(user_uniq.values())
+        direct_team_cost = sum(team_uniq.values())
+        all_real_cap = round((sum(all_uniq.values()) * 0.80) + bot.owner_real_capital, 2)
 
         denom = max(bot.total_user_capital, all_real_cap)
         if denom <= 0.0:
@@ -7600,15 +7733,13 @@ async def websocket_endpoint(websocket: WebSocket):
                         slot_ok = await asyncio.to_thread(bot.verify_user_slot_onchain, sender_wallet, prog_code, lvl_num)
                         if slot_ok:
                             bot.db_loaded = True
+                            ep_u = bot.user_claim_epochs.get(sender_wallet)
+                            new_sk = f"{prog_code}_{lvl_num}"
+                            if ep_u and new_sk in (ep_u.get("claimedSlotKeys") or []):
+                                ep_u["claimedSlotKeys"] = [k for k in ep_u["claimedSlotKeys"] if k != new_sk]
+                            if hasattr(bot, "cached_onchain_slots"):
+                                bot.cached_onchain_slots["ts"] = 0.0
                             async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-                                if slot_cost > 0.0:
-                                    await session.post(f"{SUPABASE_URL}/rest/v1/user_activated_slots", json={
-                                        "wallet_address": sender_wallet,
-                                        "program": prog_code,
-                                        "level": lvl_num,
-                                        "cost": slot_cost,
-                                        "activated_at": datetime.now(timezone.utc).isoformat()
-                                    })
                                 real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
                             if real_slots_cap is not None:
                                 bot.total_user_capital = round(real_slots_cap + bot.owner_real_capital, 2)
@@ -8138,8 +8269,8 @@ async def reset_fresh_contract_state(request: Request, key: str = ""):
     async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
         await session.delete(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=lt.{cutoff_iso}")
         await session.delete(f"{SUPABASE_URL}/rest/v1/active_positions?id=like.ID1_%25")
-        await session.delete(f"{SUPABASE_URL}/rest/v1/user_activated_slots?activated_at=lt.{cutoff_iso}")
-        await session.delete(f"{SUPABASE_URL}/rest/v1/shine_referral_rewards?created_at=lt.{cutoff_iso}")
+        bot.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0, "join_iso_map": {}}
+        bot.cached_onchain_slots = {"rows": [], "ts": 0.0, "total_users": 0}
         real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
         bot.total_user_capital = float(real_slots_cap or 0.0)
         bot.usdt_balance = bot.total_user_capital
