@@ -159,6 +159,11 @@ class UltraQuantSpotBot:
         self.cvd_net_volume = 0.0
         self.whale_fast_ratio = 50.0
         self.whale_fast_cvd = 0.0
+        self.multi_whale_windows = {"SOL": [], "BNB": [], "ETH": [], "BTC": []}
+        self.multi_whale_stats = {
+            s: {"whaleBuyPct": 50.0, "whaleNetUsd": 0.0, "bidWallRatio": 50.0, "rsi15m": 50.0, "support": 0.0, "resistance": 0.0, "whaleTrades": 0}
+            for s in ("SOL", "BNB", "ETH", "BTC")
+        }
         self.quant_prices = []
         self.quant_last_sample_ts = 0.0
         self.quant_rsi = 50.0
@@ -2643,6 +2648,88 @@ class UltraQuantSpotBot:
             self.whale_boost_multiplier = 1.0
             self.whale_dump_alert = False
 
+    def process_multi_whale_trade(self, sym, price, qty, is_buyer_maker):
+        sym = str(sym or "").upper()
+        if sym not in self.multi_whale_windows:
+            return
+        trade_val = float(price) * float(qty)
+        min_whale = 50000.0 if sym in ("BTC", "ETH") else 25000.0
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if trade_val >= min_whale:
+            weight = 2.0 if trade_val >= (min_whale * 4.0) else (1.5 if trade_val >= (min_whale * 2.0) else 1.0)
+            self.multi_whale_windows[sym].append({
+                "val": trade_val * weight,
+                "rawVal": trade_val,
+                "isBuy": (not bool(is_buyer_maker)),
+                "time": now_ts
+            })
+        cutoff = now_ts - 180.0
+        kept = [x for x in self.multi_whale_windows[sym] if x["time"] >= cutoff]
+        self.multi_whale_windows[sym] = kept
+        if kept:
+            b_vol = sum(x["val"] for x in kept if x["isBuy"])
+            s_vol = sum(x["val"] for x in kept if not x["isBuy"])
+            tot = b_vol + s_vol
+            st = self.multi_whale_stats[sym]
+            st["whaleBuyPct"] = round((b_vol / tot) * 100.0, 1) if tot > 0 else 50.0
+            st["whaleNetUsd"] = round(b_vol - s_vol, 2)
+            st["whaleTrades"] = len(kept)
+
+    def get_whale_predictions(self):
+        preds = {}
+        for sym in ("SOL", "BNB", "BTC", "ETH"):
+            cur_p = float(self.token_prices.get(sym, 0.0) or 0.0)
+            if sym == "SOL" and cur_p <= 0 and self.live_price > 0:
+                cur_p = float(self.live_price)
+            st = dict(self.multi_whale_stats.get(sym, {}))
+            w_pct = float(st.get("whaleBuyPct", 50.0) or 50.0)
+            w_net = float(st.get("whaleNetUsd", 0.0) or 0.0)
+            if sym == "SOL" and self.whale_orderflow_ratio != 50.0 and int(st.get("whaleTrades", 0)) == 0:
+                w_pct = float(self.whale_orderflow_ratio)
+                w_net = float(getattr(self, "cvd_net_volume", 0.0) or 0.0)
+            bid_ratio = float(st.get("bidWallRatio", 50.0) or 50.0)
+            rsi = float(st.get("rsi15m", 50.0) or 50.0)
+            sup = float(st.get("support", 0.0) or 0.0)
+            res = float(st.get("resistance", 0.0) or 0.0)
+            w_cnt = int(st.get("whaleTrades", 0) or 0)
+            if cur_p > 0:
+                buy_t = sup if (0 < sup < cur_p) else round(cur_p * 0.992, 2)
+                sell_t = res if (res > cur_p) else round(cur_p * 1.022, 2)
+                if buy_t >= cur_p:
+                    buy_t = round(cur_p * 0.992, 2)
+                if sell_t <= cur_p:
+                    sell_t = round(cur_p * 1.018, 2)
+            else:
+                buy_t = 0.0
+                sell_t = 0.0
+            if w_pct >= 58.0 and rsi <= 62.0:
+                sig = "STRONG BUY"
+            elif w_pct >= 52.0 or (bid_ratio >= 55.0 and rsi <= 52.0):
+                sig = "ACCUMULATE"
+            elif w_pct <= 42.0 or rsi >= 72.0:
+                sig = "WAIT DIP"
+            else:
+                sig = "SMART FLOW"
+            net_abs = abs(w_net)
+            net_str = f"{'+' if w_net >= 0 else '-'}${(net_abs / 1e6):.2f}M" if net_abs >= 1e6 else f"{'+' if w_net >= 0 else '-'}${int(round(net_abs / 1000.0))}K"
+            wall_str = f"${int(round(buy_t)):,}" if sym == "BTC" else f"${buy_t:,.2f}"
+            preds[sym] = {
+                "symbol": sym,
+                "price": round(cur_p, 2),
+                "signal": sig,
+                "buyTarget": round(buy_t, 2),
+                "sellTarget": round(sell_t, 2),
+                "whaleBuyPct": round(w_pct, 1),
+                "whaleNetUsd": round(w_net, 2),
+                "rsi": round(rsi, 1),
+                "lines": [
+                    f"Whale flow: {int(round(w_pct))}% BUY ({net_str})",
+                    f"Bid wall: {wall_str} · RSI {int(round(rsi))}",
+                    f"{w_cnt} whale orders studied" if w_cnt > 0 else f"Orderbook bid ratio: {int(round(bid_ratio))}%"
+                ]
+            }
+        return preds
+
     def update_quant_indicators(self, new_price):
         if new_price <= 0:
             return
@@ -3021,6 +3108,7 @@ class UltraQuantSpotBot:
             "whaleBoost": getattr(self, "whale_boost_multiplier", 1.0),
             "whaleDumpAlert": getattr(self, "whale_dump_alert", False),
             "cvdNetVolume": getattr(self, "cvd_net_volume", 0.0),
+            "predictions": self.get_whale_predictions(),
             "solanaDexMode": getattr(self, "solana_dex_mode", "MAINNET"),
             "canManualTrade": True,
             "subTradeCount": self.sub_trade_count,
@@ -6912,6 +7000,10 @@ def health():
 def get_bot_status(wallet: str = ""):
     return bot.get_state(wallet, include_full_ledger=True)
 
+@app.get("/api/predictions")
+def get_predictions_api():
+    return {"predictions": bot.get_whale_predictions(), "prices": bot.token_prices}
+
 @app.get("/api/auth/nonce/{wallet}")
 async def get_auth_nonce(wallet: str):
     w_raw = str(wallet or "").strip()
@@ -8172,8 +8264,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
 async def run_backend_price_feed():
     endpoints = [
-        "wss://stream.binance.com:9443/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker",
-        "wss://data-stream.binance.vision/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker"
+        "wss://stream.binance.com:9443/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker/bnbusdt@aggTrade/ethusdt@aggTrade/btcusdt@aggTrade",
+        "wss://data-stream.binance.vision/stream?streams=solusdt@trade/solusdt@bookTicker/bnbusdt@miniTicker/ethusdt@miniTicker/btcusdt@miniTicker/bnbusdt@aggTrade/ethusdt@aggTrade/btcusdt@aggTrade"
     ]
     ep_idx = 0
     last_broadcast_ts = 0.0
@@ -8199,9 +8291,19 @@ async def run_backend_price_feed():
                                 bot.process_book_ticker(bid_q, ask_q)
                                 continue
                             p = 0.0
+                            if "aggTrade" in stream_name:
+                                sym_agg = str(data.get("s") or "").upper()
+                                if sym_agg.endswith("USDT"):
+                                    agg_p = float(data.get("p") or 0.0)
+                                    agg_q = float(data.get("q") or 0.0)
+                                    if agg_p > 0 and agg_q > 0:
+                                        bot.token_prices[sym_agg[:-4]] = agg_p
+                                        bot.process_multi_whale_trade(sym_agg[:-4], agg_p, agg_q, data.get("m", False))
+                                continue
                             if "p" in data:
                                 p = float(data["p"])
                                 bot.process_market_trades([data])
+                                bot.process_multi_whale_trade("SOL", p, float(data.get("q") or 0.0), data.get("m", False))
                             elif "price" in data:
                                 p = float(data["price"])
                             if p > 0:
@@ -8217,6 +8319,83 @@ async def run_backend_price_feed():
             pass
         ep_idx += 1
         await asyncio.sleep(1)
+
+async def run_multi_whale_prediction_study():
+    await asyncio.sleep(2)
+    hosts = ["https://api.binance.com", "https://data-api.binance.vision"]
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            for sym in ("SOL", "BNB", "ETH", "BTC"):
+                pair = f"{sym}USDT"
+                for host in hosts:
+                    try:
+                        async with session.get(f"{host}/api/v3/klines?symbol={pair}&interval=15m&limit=24") as r_k:
+                            if r_k.status != 200: continue
+                            klines = await r_k.json()
+                        async with session.get(f"{host}/api/v3/depth?symbol={pair}&limit=50") as r_d:
+                            if r_d.status != 200: continue
+                            depth = await r_d.json()
+                        async with session.get(f"{host}/api/v3/aggTrades?symbol={pair}&limit=500") as r_t:
+                            if r_t.status != 200: continue
+                            trades = await r_t.json()
+                            if not isinstance(klines, list) or len(klines) < 15:
+                                continue
+                            closes = [float(k[4]) for k in klines]
+                            highs = [float(k[2]) for k in klines]
+                            lows = [float(k[3]) for k in klines]
+                            cur_p = closes[-1]
+                            if cur_p > 0:
+                                bot.token_prices[sym] = cur_p
+                            gains = sum(max(0.0, closes[i] - closes[i - 1]) for i in range(len(closes) - 14, len(closes)))
+                            losses = sum(max(0.0, closes[i - 1] - closes[i]) for i in range(len(closes) - 14, len(closes)))
+                            rsi = 100.0 if (losses == 0 and gains > 0) else (50.0 if losses == 0 else round(100.0 - (100.0 / (1.0 + (gains / 14.0) / (losses / 14.0))), 1))
+                            min_whale = 50000.0 if sym in ("BTC", "ETH") else 25000.0
+                            w_buy = w_sell = tot_buy = tot_sell = 0.0
+                            w_cnt = 0
+                            if isinstance(trades, list):
+                                for tr in trades:
+                                    usd = float(tr.get("p", 0.0)) * float(tr.get("q", 0.0))
+                                    is_b = not bool(tr.get("m", False))
+                                    if is_b: tot_buy += usd
+                                    else: tot_sell += usd
+                                    if usd >= min_whale:
+                                        w_cnt += 1
+                                        if is_b: w_buy += usd
+                                        else: w_sell += usd
+                            has_w = (w_buy + w_sell) > 0
+                            b_pct = (w_buy / (w_buy + w_sell)) * 100.0 if has_w else (((tot_buy / (tot_buy + tot_sell)) * 100.0) if (tot_buy + tot_sell) > 0 else 50.0)
+                            net_usd = (w_buy - w_sell) if has_w else (tot_buy - tot_sell)
+                            recent_low = min(lows[-12:])
+                            recent_high = max(highs[-12:])
+                            bid_wall_p, ask_wall_p, bid_ratio = recent_low, recent_high, 50.0
+                            if isinstance(depth, dict):
+                                bids = depth.get("bids", [])
+                                asks = depth.get("asks", [])
+                                max_b = sum_b = max_a = sum_a = 0.0
+                                for b in bids:
+                                    bp = float(b[0]); bu = bp * float(b[1]); sum_b += bu
+                                    if bu > max_b: max_b = bu; bid_wall_p = bp
+                                for a in asks:
+                                    ap = float(a[0]); au = ap * float(a[1]); sum_a += au
+                                    if au > max_a: max_a = au; ask_wall_p = ap
+                                if (sum_b + sum_a) > 0:
+                                    bid_ratio = round((sum_b / (sum_b + sum_a)) * 100.0, 1)
+                            sup = max(recent_low, min(cur_p * 0.996, (bid_wall_p * 0.65) + (recent_low * 0.35)))
+                            res = min(recent_high * 1.012, max(cur_p * 1.012, (ask_wall_p * 0.65) + (recent_high * 0.35)))
+                            st = bot.multi_whale_stats[sym]
+                            if int(st.get("whaleTrades", 0)) == 0 or w_cnt > 0:
+                                st["whaleBuyPct"] = round(b_pct, 1)
+                                st["whaleNetUsd"] = round(net_usd, 2)
+                                st["whaleTrades"] = max(int(st.get("whaleTrades", 0)), w_cnt)
+                            st["bidWallRatio"] = bid_ratio
+                            st["rsi15m"] = rsi
+                            st["support"] = round(sup, 2)
+                            st["resistance"] = round(res, 2)
+                            break
+                    except Exception:
+                        continue
+            await asyncio.sleep(20)
 
 async def cleanup_all_bots_24h_history():
     pkt_zone = timezone(timedelta(hours=5))
@@ -8429,6 +8608,7 @@ async def startup_event():
         pass
     asyncio.create_task(self_keep_alive_ping())
     asyncio.create_task(run_backend_price_feed())
+    asyncio.create_task(run_multi_whale_prediction_study())
     asyncio.create_task(cleanup_all_bots_24h_history())
 
 try:
