@@ -409,7 +409,7 @@ class UltraQuantSpotBot:
                 val = round(float(raw_bal) / (10 ** dec), 2)
                 if val > 0.0:
                     return val
-                break
+                continue
             except Exception:
                 continue
         candidate_tokens = [self.bsc_usdt_address]
@@ -430,7 +430,7 @@ class UltraQuantSpotBot:
                         val_rpc = round(float(raw_int) / 1e18, 2)
                         if val_rpc > 0.0:
                             return val_rpc
-                        break
+                        continue
                 except Exception:
                     continue
         return 0.0
@@ -1439,47 +1439,96 @@ class UltraQuantSpotBot:
 
     def fetch_onchain_registered_members(self):
         cache = self.cached_onchain_members
-        if not w3_deploy or not Web3.is_address(self.shine_core_address):
+        id_to_wallet = cache.setdefault("id_to_wallet", {})
+        if not Web3.is_address(self.shine_core_address):
             return cache
-        try:
-            core_abi = [
-                {"inputs": [], "name": "lastUserId", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "name": "idToAddress", "outputs": [{"internalType": "address", "name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "users", "outputs": [{"internalType": "uint256", "name": "id", "type": "uint256"}, {"internalType": "address", "name": "upline", "type": "address"}, {"internalType": "uint256", "name": "partnersCount", "type": "uint256"}, {"internalType": "uint256", "name": "joinDate", "type": "uint256"}, {"internalType": "bool", "name": "isRegistered", "type": "bool"}], "stateMutability": "view", "type": "function"}
-            ]
-            mc_abi = [
-                {"inputs": [{"components": [{"internalType": "address", "name": "target", "type": "address"}, {"internalType": "bool", "name": "allowFailure", "type": "bool"}, {"internalType": "bytes", "name": "callData", "type": "bytes"}], "internalType": "struct Multicall3.Call3[]", "name": "calls", "type": "tuple[]"}], "name": "aggregate3", "outputs": [{"components": [{"internalType": "bool", "name": "success", "type": "bool"}, {"internalType": "bytes", "name": "returnData", "type": "bytes"}], "internalType": "struct Multicall3.Result[]", "name": "returnData", "type": "tuple[]"}], "stateMutability": "payable", "type": "function"}
-            ]
-            core_cs = Web3.to_checksum_address(self.shine_core_address)
-            core = w3_deploy.eth.contract(address=core_cs, abi=core_abi)
-            mc = w3_deploy.eth.contract(address=Web3.to_checksum_address(MULTICALL3_ADDRESS), abi=mc_abi)
-            last_id = int(core.functions.lastUserId().call())
-            cache["total_users"] = max(1, last_id)
-            start_uid = max(1, int(cache.get("last_id", 0)) + 1)
-            if last_id >= start_uid:
+        core_abi = [
+            {"inputs": [], "name": "lastUserId", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+            {"inputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "name": "idToAddress", "outputs": [{"internalType": "address", "name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
+            {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "users", "outputs": [{"internalType": "uint256", "name": "id", "type": "uint256"}, {"internalType": "address", "name": "upline", "type": "address"}, {"internalType": "uint256", "name": "partnersCount", "type": "uint256"}, {"internalType": "uint256", "name": "joinDate", "type": "uint256"}, {"internalType": "bool", "name": "isRegistered", "type": "bool"}], "stateMutability": "view", "type": "function"}
+        ]
+        mc_abi = [
+            {"inputs": [{"components": [{"internalType": "address", "name": "target", "type": "address"}, {"internalType": "bool", "name": "allowFailure", "type": "bool"}, {"internalType": "bytes", "name": "callData", "type": "bytes"}], "internalType": "struct Multicall3.Call3[]", "name": "calls", "type": "tuple[]"}], "name": "aggregate3", "outputs": [{"components": [{"internalType": "bool", "name": "success", "type": "bool"}, {"internalType": "bytes", "name": "returnData", "type": "bytes"}], "internalType": "struct Multicall3.Result[]", "name": "returnData", "type": "tuple[]"}], "stateMutability": "payable", "type": "function"}
+        ]
+        rpc_clients = []
+        if w3_deploy:
+            rpc_clients.append(w3_deploy)
+        fb_urls = [
+            "https://bsc-dataseed.binance.org/",
+            "https://bsc-rpc.publicnode.com"
+        ] if IS_MAINNET else [
+            "https://bsc-testnet-rpc.publicnode.com",
+            "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
+            "https://data-seed-prebsc-2-s1.bnbchain.org:8545"
+        ]
+        for u in fb_urls:
+            try:
+                rpc_clients.append(Web3(Web3.HTTPProvider(u, request_kwargs={"timeout": 8})))
+            except Exception:
+                pass
+        core_cs = Web3.to_checksum_address(self.shine_core_address)
+        mc_cs = Web3.to_checksum_address(MULTICALL3_ADDRESS)
+        for client in rpc_clients:
+            try:
+                core = client.eth.contract(address=core_cs, abi=core_abi)
+                mc = client.eth.contract(address=mc_cs, abi=mc_abi)
+                last_id = int(core.functions.lastUserId().call())
+                if last_id <= 0:
+                    continue
+                cache["total_users"] = max(int(cache.get("total_users", 0)), last_id)
+                missing_uids = [uid for uid in range(1, last_id + 1) if uid not in id_to_wallet]
                 new_addrs = []
-                for chunk_start in range(start_uid, last_id + 1, 200):
-                    chunk_end = min(last_id + 1, chunk_start + 200)
-                    calls = [(core_cs, True, core.encode_abi("idToAddress", [uid])) for uid in range(chunk_start, chunk_end)]
-                    res_list = mc.functions.aggregate3(calls).call()
-                    for ok, raw_bytes in res_list:
-                        if ok and len(raw_bytes) >= 32:
-                            addr = ("0x" + raw_bytes[-20:].hex()).lower()
-                            if addr != "0x0000000000000000000000000000000000000000":
-                                cache["wallets"].add(addr)
-                                new_addrs.append(addr)
-                for chunk_start in range(0, len(new_addrs), 200):
-                    sub_addrs = new_addrs[chunk_start:chunk_start + 200]
+                for chunk_start in range(0, len(missing_uids), 100):
+                    uid_chunk = missing_uids[chunk_start:chunk_start + 100]
+                    calls = [(core_cs, True, core.encode_abi("idToAddress", [uid])) for uid in uid_chunk]
+                    try:
+                        res_list = mc.functions.aggregate3(calls).call()
+                        for uid, (ok, raw_bytes) in zip(uid_chunk, res_list):
+                            if ok and len(raw_bytes) >= 32:
+                                addr = ("0x" + raw_bytes[-20:].hex()).lower()
+                                if addr != "0x0000000000000000000000000000000000000000":
+                                    id_to_wallet[uid] = addr
+                                    cache["wallets"].add(addr)
+                                    new_addrs.append(addr)
+                    except Exception:
+                        pass
+                still_missing = [uid for uid in range(1, last_id + 1) if uid not in id_to_wallet]
+                for uid in still_missing:
+                    try:
+                        addr = str(core.functions.idToAddress(uid).call()).lower()
+                        if addr != "0x0000000000000000000000000000000000000000":
+                            id_to_wallet[uid] = addr
+                            cache["wallets"].add(addr)
+                            new_addrs.append(addr)
+                    except Exception:
+                        pass
+                need_upline = [a for a in list(cache["wallets"]) if a not in cache["upline_map"]]
+                for a in new_addrs:
+                    if a not in need_upline and a not in cache["upline_map"]:
+                        need_upline.append(a)
+                for chunk_start in range(0, len(need_upline), 100):
+                    sub_addrs = need_upline[chunk_start:chunk_start + 100]
                     u_calls = [(core_cs, True, core.encode_abi("users", [Web3.to_checksum_address(a)])) for a in sub_addrs]
-                    u_res = mc.functions.aggregate3(u_calls).call()
-                    for addr, (ok, raw_bytes) in zip(sub_addrs, u_res):
-                        if ok and len(raw_bytes) >= 64:
-                            up_addr = ("0x" + raw_bytes[44:64].hex()).lower()
-                            if up_addr != "0x0000000000000000000000000000000000000000":
-                                cache["upline_map"][addr] = up_addr
-                cache["last_id"] = last_id
-        except Exception:
-            pass
+                    try:
+                        u_res = mc.functions.aggregate3(u_calls).call()
+                        for addr, (ok, raw_bytes) in zip(sub_addrs, u_res):
+                            if ok and len(raw_bytes) >= 64:
+                                up_addr = ("0x" + raw_bytes[44:64].hex()).lower()
+                                if up_addr != "0x0000000000000000000000000000000000000000":
+                                    cache["upline_map"][addr] = up_addr
+                    except Exception:
+                        pass
+                contiguous_id = 0
+                for uid in range(1, last_id + 1):
+                    if uid in id_to_wallet:
+                        contiguous_id = uid
+                    else:
+                        break
+                cache["last_id"] = contiguous_id
+                if len(id_to_wallet) >= last_id:
+                    break
+            except Exception:
+                continue
         return cache
 
     async def fetch_all_supabase_rows(self, session, base_url):
@@ -1518,6 +1567,7 @@ class UltraQuantSpotBot:
             slot_rows = await self.fetch_all_supabase_rows(session, f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at")
             if isinstance(slot_rows, list):
                 unique_slots = {}
+                onchain_complete = int(onchain_info.get("total_users", 0)) > 0 and len(onchain_wallets) >= int(onchain_info.get("total_users", 0))
                 for s in slot_rows:
                     w_addr = str(s.get("wallet_address") or "").lower().strip()
                     if not w_addr or w_addr == root_owner_lower:
@@ -1525,7 +1575,7 @@ class UltraQuantSpotBot:
                     act_at = str(s.get("activated_at") or "")
                     if act_at and act_at[:19] < cutoff_prefix:
                         continue
-                    if onchain_wallets and w_addr not in onchain_wallets:
+                    if onchain_complete and w_addr not in onchain_wallets:
                         continue
                     s_key = f"{w_addr}_{s.get('program')}_{s.get('level')}"
                     unique_slots[s_key] = float(s.get("cost") or 0.0)
@@ -1554,6 +1604,8 @@ class UltraQuantSpotBot:
                             except Exception:
                                 self.owner_real_capital = 0.0
                             saved_cap = float(row.get("total_user_capital") or 0.0) if "total_user_capital" in row and row.get("total_user_capital") is not None else 0.0
+                            if self.owner_real_capital <= 0.0 and real_slots_cap is not None and saved_cap > real_slots_cap:
+                                self.owner_real_capital = round(max(0.0, saved_cap - real_slots_cap), 2)
                             if real_slots_cap is not None:
                                 self.total_user_capital = round(real_slots_cap + self.owner_real_capital, 2)
                             elif saved_cap > 0.0:
@@ -2069,7 +2121,7 @@ class UltraQuantSpotBot:
                                     if is_sell_trade:
                                         spot_closed_profit += p_val
 
-                            self.full_profit_ledger = [x for x in all_logs if str(x.get("side","")).upper() in ("SELL", "EXIT") and not str(x.get("orderId","")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_", "AIR9_", "CHR10_"))]
+                            self.full_profit_ledger = [x for x in all_logs if ("SELL" in str(x.get("side","")).upper() or "EXIT" in str(x.get("execType","")).upper()) and float(x.get("solAmount") or 0.0) > 0 and not str(x.get("orderId","")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_", "AIR9_", "CHR10_"))]
                             self.trades_history = all_logs[:2000]
                             self.spot_trades_history = bot_logs[:2000]
                             self.micro_trades_history = micro_logs[:2000]
@@ -2108,7 +2160,7 @@ class UltraQuantSpotBot:
                             if summed_all != 0.0 or self.realized_pnl == 0.0:
                                 self.realized_pnl = summed_all
                             if self.win_trade_counter == 0 and self.realized_pnl > 0.0:
-                                bot_sells = [x for x in reversed(all_logs) if str(x.get("side", "")).upper() == "SELL" and not str(x.get("orderId", "")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_", "AIR9_", "CHR10_")) and float(x.get("profit", 0.0)) > 0.0]
+                                bot_sells = [x for x in reversed(self.full_profit_ledger) if float(x.get("profit", 0.0)) > 0.0]
                                 for bs in bot_sells:
                                     self.win_trade_counter += 1
                                     fp = round(float(bs.get("profit", 0.0)) * 0.0625, 6)
@@ -2305,18 +2357,21 @@ class UltraQuantSpotBot:
             side_chk = str(trade_data.get("side") or "").upper()
             ex_chk = str(trade_data.get("exec_type") or trade_data.get("execType") or "").upper()
             if ("SELL" in side_chk or "EXIT" in ex_chk) and not oid_chk.startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_", "AIR9_", "CHR10_")):
-                self.full_profit_ledger.insert(0, {
-                    "orderId": oid_chk,
-                    "side": side_chk,
-                    "price": float(trade_data.get("price", 0.0)),
-                    "solAmount": float(trade_data.get("sol_amount") or trade_data.get("solAmount", 0.0)),
-                    "fee": float(trade_data.get("fee", 0.0)),
-                    "profit": float(trade_data.get("profit", 0.0)),
-                    "round": int(trade_data.get("round", 0)),
-                    "execType": ex_chk,
-                    "label": str(trade_data.get("label") or ""),
-                    "timestamp": trade_data.get("timestamp") or datetime.now(timezone.utc).isoformat()
-                })
+                if not oid_chk or not any(str(x.get("orderId") or "").upper() == oid_chk for x in self.full_profit_ledger):
+                    p_num = float(trade_data.get("profit", 0.0))
+                    self.full_profit_ledger.insert(0, {
+                        "orderId": oid_chk,
+                        "side": side_chk,
+                        "price": float(trade_data.get("price", 0.0)),
+                        "solAmount": float(trade_data.get("sol_amount") or trade_data.get("solAmount", 0.0)),
+                        "fee": float(trade_data.get("fee", 0.0)),
+                        "profit": p_num,
+                        "realizedPnl": p_num,
+                        "round": int(trade_data.get("round", 0)),
+                        "execType": ex_chk,
+                        "label": str(trade_data.get("label") or ""),
+                        "timestamp": trade_data.get("timestamp") or datetime.now(timezone.utc).isoformat()
+                    })
         except Exception:
             pass
         try:
@@ -2535,7 +2590,7 @@ class UltraQuantSpotBot:
         self.active_round = calculated_round
         self.sub_trade_count = self.round_trades_done.get(self.active_round, 0)
 
-    def get_state(self, wallet=""):
+    def get_state(self, wallet="", include_full_ledger=False):
         req_wallet = str(wallet or "").strip()
         eff_wallet = req_wallet if req_wallet else self.connected_wallet_address
         eff_lower = eff_wallet.lower()
@@ -2822,6 +2877,8 @@ class UltraQuantSpotBot:
             "maxSubTrades": self.max_sub_trades,
             "activePositions": self.active_positions,
             "tradesHistory": self.trades_history,
+            "fullProfitLedger": self.full_profit_ledger if (include_full_ledger or len(self.full_profit_ledger) <= 1500) else [],
+            "ledgerCount": len(self.full_profit_ledger),
             "spotTradesHistory": [{
                 "orderId": p["id"],
                 "side": "BUY",
@@ -6636,7 +6693,7 @@ def health():
 
 @app.get("/status")
 def get_bot_status(wallet: str = ""):
-    return bot.get_state(wallet)
+    return bot.get_state(wallet, include_full_ledger=True)
 
 @app.get("/api/auth/nonce/{wallet}")
 async def get_auth_nonce(wallet: str):
@@ -7408,7 +7465,7 @@ async def confirm_claim_sync(request: Request):
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     try:
-        await websocket.send_text(json.dumps(bot.get_state("")))
+        await websocket.send_text(json.dumps(bot.get_state("", include_full_ledger=True)))
         while True:
             data = await websocket.receive_text()
             try:
@@ -7467,11 +7524,11 @@ async def websocket_endpoint(websocket: WebSocket):
                                     bot.recalc_bot_usdt_balance()
                                     asyncio.create_task(bot.db_sync_state(force=True))
                                     bot.check_and_trigger_fund_tiers()
-                        await websocket.send_text(json.dumps(bot.get_state(w_req)))
+                        await websocket.send_text(json.dumps(bot.get_state(w_req, include_full_ledger=True)))
                 elif action == "DISCONNECT_WALLET":
                     manager.set_wallet(websocket, "")
                     sock_w = ""
-                    await websocket.send_text(json.dumps(bot.get_state("")))
+                    await websocket.send_text(json.dumps(bot.get_state("", include_full_ledger=True)))
                 def _ws_wallet_authorized(w_addr):
                     if not REQUIRE_WALLET_AUTH:
                         return True
