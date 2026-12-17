@@ -219,6 +219,15 @@ class UltraQuantSpotBot:
         self.render_miss_count = 0
         self.home_last_ref_price = 0.0
         self.grid_top = 250.0
+        self.airdrop_wallet_address = os.environ.get("AIRDROP_WALLET_ADDRESS", "0xb371Dc77B0E8f7f4eFA06925673B3F063B531832").strip()
+        self.charity_wallet_address = os.environ.get("CHARITY_WALLET_ADDRESS", "0x546c521EF3d3E5a9fDCB9F1F50981FCb7B6AD0E9").strip()
+        self.airdrop_wallet_usdt = 0.0
+        self.charity_wallet_usdt = 0.0
+        self.airdrop_wallet_authorized = False
+        self.charity_wallet_authorized = False
+        self.airdrop_trade_inflight = False
+        self.charity_trade_inflight = False
+        self.last_special_wallet_sync_ts = 0.0
         self.airdrop_positions = []
         self.charity_positions = []
         self.airdrop_tb_active = False
@@ -1852,8 +1861,12 @@ class UltraQuantSpotBot:
                                         except Exception:
                                             pass
                                 elif p_id.startswith("AIR9_"):
+                                    if float(pos_obj.get("targetPrice") or 0.0) > 0.0:
+                                        pos_obj["onchainTokenAmount"] = float(pos_obj["targetPrice"])
                                     self.airdrop_positions.append(pos_obj)
                                 elif p_id.startswith("CHR10_"):
+                                    if float(pos_obj.get("targetPrice") or 0.0) > 0.0:
+                                        pos_obj["onchainTokenAmount"] = float(pos_obj["targetPrice"])
                                     self.charity_positions.append(pos_obj)
                                 elif p_id.startswith("AIR_"):
                                     w_air = p_id[4:].lower()
@@ -2990,6 +3003,12 @@ class UltraQuantSpotBot:
             "ownerProfit5pctPool": round(self.owner_profit_5pct_pool, 6),
             "airdrop5pctPool": round(self.airdrop_5pct_pool, 6),
             "charity5pctPool": round(self.charity_5pct_pool, 6),
+            "airdropWalletAddress": self.airdrop_wallet_address,
+            "charityWalletAddress": self.charity_wallet_address,
+            "airdropWalletUsdt": round(self.airdrop_wallet_usdt, 2),
+            "charityWalletUsdt": round(self.charity_wallet_usdt, 2),
+            "airdropBotActive": bool(self.airdrop_wallet_authorized),
+            "charityBotActive": bool(self.charity_wallet_authorized),
             "airdropPositions": self.airdrop_positions,
             "charityPositions": self.charity_positions,
             "commodityMarket": self.commodity_products,
@@ -3145,13 +3164,13 @@ class UltraQuantSpotBot:
         total_elig_spent = sum(spent_dict.get(r, 0.0) for r in eligible_rounds)
         if (total_elig_cap - total_elig_spent + 0.05) < target_size:
             return False, 0
-        round_max = self.round_allocations.get(cur_rnd, 0.10) * total_pool_budget
+        round_max = self.round_allocations.get(cur_rnd, 0.08) * total_pool_budget
         round_spent = spent_dict.get(cur_rnd, 0.0)
         if (round_max - round_spent) >= target_size:
             spent_dict[cur_rnd] = round(round_spent + target_size, 2)
             return True, 0
         for r_donor in donors:
-            d_alloc = self.round_allocations.get(r_donor, 0.10) * total_pool_budget
+            d_alloc = self.round_allocations.get(r_donor, 0.08) * total_pool_budget
             d_spent = spent_dict.get(r_donor, 0.0)
             if (d_alloc - d_spent) >= target_size:
                 spent_dict[r_donor] = round(d_spent + target_size, 2)
@@ -3160,7 +3179,7 @@ class UltraQuantSpotBot:
         best_donor = cur_rnd
         best_free = round_max - round_spent
         for r_donor in donors:
-            d_alloc = self.round_allocations.get(r_donor, 0.10) * total_pool_budget
+            d_alloc = self.round_allocations.get(r_donor, 0.08) * total_pool_budget
             d_free = d_alloc - spent_dict.get(r_donor, 0.0)
             if d_free > best_free:
                 best_free = d_free
@@ -5799,261 +5818,328 @@ class UltraQuantSpotBot:
             self.vip_bot_tb_active[k_id] = False
             self.vip_bot_tb_stage[k_id] = "IDLE"
 
+    def _ensure_special_wallet_allowance_sync(self, wallet_addr: str, priv_key: str, token_addr: str):
+        if not w3_deploy or not Web3.is_address(wallet_addr) or not Web3.is_address(self.shine_vault_address) or not Web3.is_address(token_addr):
+            return False
+        try:
+            w_cs = Web3.to_checksum_address(wallet_addr)
+            v_cs = Web3.to_checksum_address(self.shine_vault_address)
+            t_cs = Web3.to_checksum_address(token_addr)
+            abi = [
+                {"inputs": [{"internalType": "address", "name": "o", "type": "address"}, {"internalType": "address", "name": "s", "type": "address"}], "name": "allowance", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
+                {"inputs": [{"internalType": "address", "name": "s", "type": "address"}, {"internalType": "uint256", "name": "a", "type": "uint256"}], "name": "approve", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "nonpayable", "type": "function"}
+            ]
+            tc = w3_deploy.eth.contract(address=t_cs, abi=abi)
+            cur_allow = int(tc.functions.allowance(w_cs, v_cs).call())
+            if cur_allow >= 10**21:
+                return True
+            if not priv_key:
+                return False
+            acct = w3_deploy.eth.account.from_key(priv_key)
+            if acct.address.lower() != w_cs.lower():
+                return False
+            min_gwei = "0.1" if IS_MAINNET else "1"
+            with tx_nonce_lock:
+                rpc_nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
+                nonce = max(rpc_nonce, tx_nonce_cursor.get(acct.address.lower(), rpc_nonce))
+                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei(min_gwei, "gwei"))
+                tx = tc.functions.approve(v_cs, (2**256) - 1).build_transaction({
+                    "from": acct.address,
+                    "nonce": nonce,
+                    "gas": 90000,
+                    "gasPrice": gas_price,
+                    "chainId": w3_deploy.eth.chain_id
+                })
+                signed = w3_deploy.eth.account.sign_transaction(tx, private_key=priv_key)
+                raw_tx = getattr(signed, "raw_transaction", getattr(signed, "rawTransaction", None))
+                sent_hash = w3_deploy.eth.send_raw_transaction(raw_tx)
+                tx_nonce_cursor[acct.address.lower()] = nonce + 1
+            receipt = w3_deploy.eth.wait_for_transaction_receipt(sent_hash, timeout=90)
+            return int(getattr(receipt, "status", 0)) == 1
+        except Exception:
+            return False
+
+    def sync_special_wallet_balances_sync(self):
+        self.last_special_wallet_sync_ts = time.time()
+        try:
+            if Web3.is_address(self.airdrop_wallet_address):
+                air_bal = float(self.fetch_wallet_usdt_balance(self.airdrop_wallet_address) or 0.0)
+                self.airdrop_wallet_usdt = round(max(0.0, air_bal), 2)
+        except Exception:
+            pass
+        try:
+            if Web3.is_address(self.charity_wallet_address):
+                chr_bal = float(self.fetch_wallet_usdt_balance(self.charity_wallet_address) or 0.0)
+                self.charity_wallet_usdt = round(max(0.0, chr_bal), 2)
+        except Exception:
+            pass
+        if w3_deploy and BOT_EXECUTOR_KEY and Web3.is_address(self.shine_vault_address):
+            air_key = os.environ.get("AIRDROP_WALLET_KEY", "").strip()
+            chr_key = os.environ.get("CHARITY_WALLET_KEY", "").strip()
+            tmap = self.get_manual_token_map()
+            sol_tok = tmap.get("SOL") or self.bsc_target_token
+            self.airdrop_wallet_authorized = self._ensure_special_wallet_allowance_sync(self.airdrop_wallet_address, air_key, self.bsc_usdt_address)
+            if self.airdrop_wallet_authorized and air_key:
+                self._ensure_special_wallet_allowance_sync(self.airdrop_wallet_address, air_key, sol_tok)
+            self.charity_wallet_authorized = self._ensure_special_wallet_allowance_sync(self.charity_wallet_address, chr_key, self.bsc_usdt_address)
+            if self.charity_wallet_authorized and chr_key:
+                self._ensure_special_wallet_allowance_sync(self.charity_wallet_address, chr_key, sol_tok)
+        else:
+            self.airdrop_wallet_authorized = (self.dex_execution_mode != "VAULT_ONCHAIN")
+            self.charity_wallet_authorized = (self.dex_execution_mode != "VAULT_ONCHAIN")
+
+    def _get_special_round_slot_plan(self, free_usdt: float, positions: list):
+        open_inv = sum(float(p.get("invested", 0.0)) for p in positions)
+        total_cap = round(max(0.0, float(free_usdt or 0.0)) + open_inv, 2)
+        min_ord = self.get_min_order_size()
+        if total_cap < min_ord:
+            return 0, 0.0, total_cap
+        max_slots = min(8, max(1, int(total_cap // min_ord)))
+        slot_size = max(min_ord, round(total_cap / max_slots, 2))
+        return max_slots, slot_size, total_cap
+
+    async def _dispatch_special_wallet_buy(self, kind: str, wallet_addr: str, trade_amt: float, max_slots: int, cur_p: float):
+        is_air = (kind == "AIRDROP")
+        try:
+            positions = self.airdrop_positions if is_air else self.charity_positions
+            round_num = 9 if is_air else 10
+            id_prefix = "AIR9_" if is_air else "CHR10_"
+            exec_type = "ROUND9_AIRDROP_ENTRY" if is_air else "ROUND10_CHARITY_ENTRY"
+            label_prefix = "R9 AIRDROP" if is_air else "R10 CHARITY"
+
+            tx_hash = ""
+            onchain_verified = False
+            onchain_tok_qty = 0.0
+            if self.dex_execution_mode == "VAULT_ONCHAIN":
+                res = await asyncio.to_thread(self._execute_user_manual_vault_swap_sync, wallet_addr, "SOL", True, trade_amt, 0, "USDT")
+                if not res or res.get("status") != "CONFIRMED":
+                    return
+                tx_hash = str(res.get("txHash") or "")
+                onchain_verified = True
+                onchain_tok_qty = float(res.get("filledOut") or 0.0)
+                await asyncio.to_thread(self.sync_special_wallet_balances_sync)
+            else:
+                if is_air:
+                    self.airdrop_wallet_usdt = max(0.0, round(self.airdrop_wallet_usdt - trade_amt, 2))
+                else:
+                    self.charity_wallet_usdt = max(0.0, round(self.charity_wallet_usdt - trade_amt, 2))
+
+            sol_amt = round(trade_amt / cur_p, 4)
+            pos_id = id_prefix + str(uuid.uuid4())[:6]
+            slot_idx = len(positions) + 1
+            pos = {
+                "id": pos_id,
+                "round": round_num,
+                "subTrade": slot_idx,
+                "label": f"{label_prefix} ({slot_idx}/{max_slots})",
+                "entryPrice": round(cur_p, 2),
+                "solAmount": sol_amt,
+                "invested": round(trade_amt, 2),
+                "isMacro": False,
+                "targetPrice": round(onchain_tok_qty, 8) if onchain_tok_qty > 0 else 0.0,
+                "onchainTokenAmount": onchain_tok_qty if onchain_tok_qty > 0 else 0.0,
+                "walletAddress": wallet_addr,
+                "txHash": tx_hash,
+                "onChainVerified": onchain_verified,
+                "ts_high": round(cur_p, 2),
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            }
+            positions.append(pos)
+            if is_air:
+                self.airdrop_last_ref_price = cur_p
+            else:
+                self.charity_last_ref_price = cur_p
+            t_rec = {
+                "orderId": pos_id + "_B",
+                "side": "BUY",
+                "price": round(cur_p, 2),
+                "solAmount": sol_amt,
+                "fee": 0.0,
+                "profit": 0.0,
+                "round": round_num,
+                "execType": exec_type,
+                "txHash": tx_hash,
+                "onChainVerified": onchain_verified,
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            }
+            self.trades_history.insert(0, t_rec)
+            self.trades_history = self.trades_history[:2000]
+            await self.db_save_buy(pos, t_rec)
+            await manager.broadcast("")
+        except Exception:
+            pass
+        finally:
+            if is_air:
+                self.airdrop_trade_inflight = False
+            else:
+                self.charity_trade_inflight = False
+
+    async def _dispatch_special_wallet_sell(self, kind: str, wallet_addr: str, pos: dict, cur_p: float):
+        is_air = (kind == "AIRDROP")
+        try:
+            positions = self.airdrop_positions if is_air else self.charity_positions
+            round_num = 9 if is_air else 10
+            exec_type = "ROUND9_AIRDROP_EXIT" if is_air else "ROUND10_CHARITY_EXIT"
+            sol_amt = float(pos["solAmount"])
+            inv = float(pos["invested"])
+            sell_token_amt = float(pos.get("onchainTokenAmount") or pos.get("targetPrice") or 0.0)
+            if sell_token_amt <= 0.0:
+                sell_token_amt = sol_amt
+
+            tx_hash = ""
+            onchain_verified = False
+            real_out_usdt = 0.0
+            if self.dex_execution_mode == "VAULT_ONCHAIN":
+                if float(pos.get("onchainTokenAmount") or pos.get("targetPrice") or 0.0) <= 0.0 and not pos.get("onChainVerified"):
+                    return
+                res = await asyncio.to_thread(self._execute_user_manual_vault_swap_sync, wallet_addr, "SOL", False, sell_token_amt, 0, "USDT")
+                if not res or res.get("status") != "CONFIRMED":
+                    return
+                tx_hash = str(res.get("txHash") or "")
+                onchain_verified = True
+                real_out_usdt = float(res.get("filledOut") or 0.0)
+                await asyncio.to_thread(self.sync_special_wallet_balances_sync)
+            else:
+                real_out_usdt = (sol_amt * cur_p) * (1.0 - self.taker_fee_pct)
+                if is_air:
+                    self.airdrop_wallet_usdt = round(self.airdrop_wallet_usdt + real_out_usdt, 2)
+                else:
+                    self.charity_wallet_usdt = round(self.charity_wallet_usdt + real_out_usdt, 2)
+
+            profit = round((real_out_usdt if real_out_usdt > 0 else (sol_amt * cur_p)) - inv, 4)
+            if pos in positions:
+                positions.remove(pos)
+            if is_air:
+                self.airdrop_last_ref_price = cur_p
+            else:
+                self.charity_last_ref_price = cur_p
+            t_rec = {
+                "orderId": pos["id"] + "_S",
+                "side": "SELL",
+                "price": round(cur_p, 2),
+                "solAmount": round(sol_amt, 4),
+                "fee": 0.0,
+                "profit": profit,
+                "realizedPnl": profit,
+                "round": round_num,
+                "execType": exec_type,
+                "txHash": tx_hash,
+                "onChainVerified": onchain_verified,
+                "timestamp": datetime.now(timezone.utc).isoformat()
+            }
+            self.trades_history.insert(0, t_rec)
+            self.trades_history = self.trades_history[:2000]
+            await self.db_save_sell_individual(pos["id"], t_rec)
+            await manager.broadcast("")
+        except Exception:
+            pass
+        finally:
+            if is_air:
+                self.airdrop_trade_inflight = False
+            else:
+                self.charity_trade_inflight = False
+
     def run_round9_10_pool_tick(self):
         if self.is_paused or self.live_price <= 0:
             return
         cur_p = float(self.live_price)
         cur_rnd = self.active_round
 
-        for pos in list(self.airdrop_positions):
-            ent = float(pos["entryPrice"])
-            if cur_p > ent:
-                if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
-                    pos["ts_high"] = round(cur_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - ent) / ent
-                pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
-                    if cur_p <= stop_lvl:
-                        sol_amt = float(pos["solAmount"])
-                        inv = float(pos["invested"])
-                        gross = sol_amt * cur_p
-                        fee = gross * self.taker_fee_pct
-                        net_ret = gross - fee
-                        profit = round(net_ret - inv, 4)
-                        if profit >= 0.001:
-                            self.credit_owner_fee(fee)
-                            self.airdrop_5pct_pool = round(self.airdrop_5pct_pool + net_ret, 6)
-                            self.airdrop_positions.remove(pos)
-                            self.airdrop_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos["id"] + "_S",
-                                "side": "SELL",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": profit,
-                                "realizedPnl": profit,
-                                "round": 9,
-                                "execType": "ROUND9_AIRDROP_EXIT",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:2000]
-                            asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
+        # Trailing Profit Exit for open Round 9 (Airdrop Wallet) positions
+        if not self.airdrop_trade_inflight:
+            for pos in list(self.airdrop_positions):
+                ent = float(pos["entryPrice"])
+                if cur_p > ent:
+                    if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
+                        pos["ts_high"] = round(cur_p, 2)
+                    peak = float(pos["ts_high"])
+                    gain_pct = (peak - ent) / ent
+                    pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
+                    if pb_pct > 0.0:
+                        stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
+                        if cur_p <= stop_lvl:
+                            sol_amt = float(pos["solAmount"])
+                            inv = float(pos["invested"])
+                            est_profit = round((sol_amt * cur_p * (1.0 - self.taker_fee_pct)) - inv, 4)
+                            if est_profit >= 0.001:
+                                self.airdrop_trade_inflight = True
+                                asyncio.create_task(self._dispatch_special_wallet_sell("AIRDROP", self.airdrop_wallet_address, pos, cur_p))
+                                break
 
-        for pos in list(self.charity_positions):
-            ent = float(pos["entryPrice"])
-            if cur_p > ent:
-                if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
-                    pos["ts_high"] = round(cur_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - ent) / ent
-                pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
-                    if cur_p <= stop_lvl:
-                        sol_amt = float(pos["solAmount"])
-                        inv = float(pos["invested"])
-                        gross = sol_amt * cur_p
-                        fee = gross * self.taker_fee_pct
-                        net_ret = gross - fee
-                        profit = round(net_ret - inv, 4)
-                        if profit >= 0.001:
-                            self.credit_owner_fee(fee)
-                            self.charity_5pct_pool = round(self.charity_5pct_pool + net_ret, 6)
-                            self.charity_positions.remove(pos)
-                            self.charity_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos["id"] + "_S",
-                                "side": "SELL",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": profit,
-                                "realizedPnl": profit,
-                                "round": 10,
-                                "execType": "ROUND10_CHARITY_EXIT",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:2000]
-                            asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
+        # Trailing Profit Exit for open Round 10 (Charity Wallet) positions
+        if not self.charity_trade_inflight:
+            for pos in list(self.charity_positions):
+                ent = float(pos["entryPrice"])
+                if cur_p > ent:
+                    if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
+                        pos["ts_high"] = round(cur_p, 2)
+                    peak = float(pos["ts_high"])
+                    gain_pct = (peak - ent) / ent
+                    pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
+                    if pb_pct > 0.0:
+                        stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
+                        if cur_p <= stop_lvl:
+                            sol_amt = float(pos["solAmount"])
+                            inv = float(pos["invested"])
+                            est_profit = round((sol_amt * cur_p * (1.0 - self.taker_fee_pct)) - inv, 4)
+                            if est_profit >= 0.001:
+                                self.charity_trade_inflight = True
+                                asyncio.create_task(self._dispatch_special_wallet_sell("CHARITY", self.charity_wallet_address, pos, cur_p))
+                                break
 
-        if cur_rnd == 9 and self.airdrop_5pct_pool >= 5.0 and len(self.airdrop_positions) < 4:
-            trade_amt = round(min(self.airdrop_5pct_pool, max(5.0, self.airdrop_5pct_pool * 0.25)), 2)
-            if len(self.airdrop_positions) == 0 and self.airdrop_last_ref_price <= 0 and not self.whale_dump_alert:
-                fee = trade_amt * self.taker_fee_pct
-                self.credit_owner_fee(fee)
-                sol_amt = (trade_amt - fee) / cur_p
-                self.airdrop_5pct_pool = round(self.airdrop_5pct_pool - trade_amt, 6)
-                pos_id = "AIR9_" + str(uuid.uuid4())[:6]
-                pos = {
-                    "id": pos_id,
-                    "round": 9,
-                    "subTrade": len(self.airdrop_positions) + 1,
-                    "label": "R9 AIRDROP POOL",
-                    "entryPrice": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "invested": trade_amt,
-                    "isMacro": False,
-                    "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.airdrop_positions.append(pos)
-                self.airdrop_last_ref_price = cur_p
-                t_rec = {
-                    "orderId": pos_id + "_B",
-                    "side": "BUY",
-                    "price": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "fee": round(fee, 4),
-                    "profit": 0.0,
-                    "round": 9,
-                    "execType": "ROUND9_AIRDROP_ENTRY",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:2000]
-                asyncio.create_task(self.db_save_buy(pos, t_rec))
-                asyncio.create_task(self.db_save_global_div_state())
-            else:
-                ref_p = min(float(p["entryPrice"]) for p in self.airdrop_positions) if self.airdrop_positions else self.airdrop_last_ref_price
-                if (ref_p - cur_p) >= 0.25:
-                    if not self.airdrop_tb_active:
-                        self.airdrop_tb_active = True
-                        self.airdrop_tb_lowest = cur_p
-                    else:
-                        if cur_p < self.airdrop_tb_lowest:
+        min_ord = self.get_min_order_size()
+
+        # Round 9 Bot-Only Entry from Real Airdrop Wallet
+        if cur_rnd == 9 and not self.airdrop_trade_inflight and (self.dex_execution_mode != "VAULT_ONCHAIN" or self.airdrop_wallet_authorized):
+            max_slots, slot_size, _ = self._get_special_round_slot_plan(self.airdrop_wallet_usdt, self.airdrop_positions)
+            if self.airdrop_wallet_usdt >= min_ord and max_slots > 0 and len(self.airdrop_positions) < max_slots:
+                rem_after = round(self.airdrop_wallet_usdt - slot_size, 2)
+                trade_amt = round(self.airdrop_wallet_usdt, 2) if (len(self.airdrop_positions) == max_slots - 1 or rem_after < min_ord) else round(min(self.airdrop_wallet_usdt, slot_size), 2)
+                if len(self.airdrop_positions) == 0 and not self.whale_dump_alert:
+                    self.airdrop_trade_inflight = True
+                    asyncio.create_task(self._dispatch_special_wallet_buy("AIRDROP", self.airdrop_wallet_address, trade_amt, max_slots, cur_p))
+                elif len(self.airdrop_positions) > 0:
+                    ref_p = min(float(p["entryPrice"]) for p in self.airdrop_positions)
+                    if (ref_p - cur_p) >= 0.25:
+                        if not self.airdrop_tb_active:
+                            self.airdrop_tb_active = True
                             self.airdrop_tb_lowest = cur_p
-                        if cur_p >= (self.airdrop_tb_lowest * 1.0010):
-                            self.airdrop_tb_active = False
-                            self.airdrop_tb_lowest = 0.0
-                            fee = trade_amt * self.taker_fee_pct
-                            self.credit_owner_fee(fee)
-                            sol_amt = (trade_amt - fee) / cur_p
-                            self.airdrop_5pct_pool = round(self.airdrop_5pct_pool - trade_amt, 6)
-                            pos_id = "AIR9_" + str(uuid.uuid4())[:6]
-                            pos = {
-                                "id": pos_id,
-                                "round": 9,
-                                "subTrade": len(self.airdrop_positions) + 1,
-                                "label": "R9 AIRDROP POOL",
-                                "entryPrice": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "invested": trade_amt,
-                                "isMacro": False,
-                                "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.airdrop_positions.append(pos)
-                            self.airdrop_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos_id + "_B",
-                                "side": "BUY",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": 0.0,
-                                "round": 9,
-                                "execType": "ROUND9_AIRDROP_ENTRY",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:2000]
-                            asyncio.create_task(self.db_save_buy(pos, t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-                else:
-                    self.airdrop_tb_active = False
-
-        if cur_rnd == 10 and self.charity_5pct_pool >= 5.0 and len(self.charity_positions) < 4:
-            trade_amt = round(min(self.charity_5pct_pool, max(5.0, self.charity_5pct_pool * 0.25)), 2)
-            if len(self.charity_positions) == 0 and self.charity_last_ref_price <= 0 and not self.whale_dump_alert:
-                fee = trade_amt * self.taker_fee_pct
-                self.credit_owner_fee(fee)
-                sol_amt = (trade_amt - fee) / cur_p
-                self.charity_5pct_pool = round(self.charity_5pct_pool - trade_amt, 6)
-                pos_id = "CHR10_" + str(uuid.uuid4())[:6]
-                pos = {
-                    "id": pos_id,
-                    "round": 10,
-                    "subTrade": len(self.charity_positions) + 1,
-                    "label": "R10 CHARITY POOL",
-                    "entryPrice": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "invested": trade_amt,
-                    "isMacro": False,
-                    "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.charity_positions.append(pos)
-                self.charity_last_ref_price = cur_p
-                t_rec = {
-                    "orderId": pos_id + "_B",
-                    "side": "BUY",
-                    "price": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "fee": round(fee, 4),
-                    "profit": 0.0,
-                    "round": 10,
-                    "execType": "ROUND10_CHARITY_ENTRY",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:2000]
-                asyncio.create_task(self.db_save_buy(pos, t_rec))
-                asyncio.create_task(self.db_save_global_div_state())
-            else:
-                ref_p = min(float(p["entryPrice"]) for p in self.charity_positions) if self.charity_positions else self.charity_last_ref_price
-                if (ref_p - cur_p) >= 0.25:
-                    if not self.charity_tb_active:
-                        self.charity_tb_active = True
-                        self.charity_tb_lowest = cur_p
+                        else:
+                            if cur_p < self.airdrop_tb_lowest:
+                                self.airdrop_tb_lowest = cur_p
+                            if cur_p >= (self.airdrop_tb_lowest * 1.0010):
+                                self.airdrop_tb_active = False
+                                self.airdrop_tb_lowest = 0.0
+                                self.airdrop_trade_inflight = True
+                                asyncio.create_task(self._dispatch_special_wallet_buy("AIRDROP", self.airdrop_wallet_address, trade_amt, max_slots, cur_p))
                     else:
-                        if cur_p < self.charity_tb_lowest:
+                        self.airdrop_tb_active = False
+
+        # Round 10 Bot-Only Entry from Real Charity Wallet
+        if cur_rnd == 10 and not self.charity_trade_inflight and (self.dex_execution_mode != "VAULT_ONCHAIN" or self.charity_wallet_authorized):
+            max_slots, slot_size, _ = self._get_special_round_slot_plan(self.charity_wallet_usdt, self.charity_positions)
+            if self.charity_wallet_usdt >= min_ord and max_slots > 0 and len(self.charity_positions) < max_slots:
+                rem_after = round(self.charity_wallet_usdt - slot_size, 2)
+                trade_amt = round(self.charity_wallet_usdt, 2) if (len(self.charity_positions) == max_slots - 1 or rem_after < min_ord) else round(min(self.charity_wallet_usdt, slot_size), 2)
+                if len(self.charity_positions) == 0 and not self.whale_dump_alert:
+                    self.charity_trade_inflight = True
+                    asyncio.create_task(self._dispatch_special_wallet_buy("CHARITY", self.charity_wallet_address, trade_amt, max_slots, cur_p))
+                elif len(self.charity_positions) > 0:
+                    ref_p = min(float(p["entryPrice"]) for p in self.charity_positions)
+                    if (ref_p - cur_p) >= 0.25:
+                        if not self.charity_tb_active:
+                            self.charity_tb_active = True
                             self.charity_tb_lowest = cur_p
-                        if cur_p >= (self.charity_tb_lowest * 1.0010):
-                            self.charity_tb_active = False
-                            self.charity_tb_lowest = 0.0
-                            fee = trade_amt * self.taker_fee_pct
-                            self.credit_owner_fee(fee)
-                            sol_amt = (trade_amt - fee) / cur_p
-                            self.charity_5pct_pool = round(self.charity_5pct_pool - trade_amt, 6)
-                            pos_id = "CHR10_" + str(uuid.uuid4())[:6]
-                            pos = {
-                                "id": pos_id,
-                                "round": 10,
-                                "subTrade": len(self.charity_positions) + 1,
-                                "label": "R10 CHARITY POOL",
-                                "entryPrice": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "invested": trade_amt,
-                                "isMacro": False,
-                                "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.charity_positions.append(pos)
-                            self.charity_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos_id + "_B",
-                                "side": "BUY",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": 0.0,
-                                "round": 10,
-                                "execType": "ROUND10_CHARITY_ENTRY",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:2000]
-                            asyncio.create_task(self.db_save_buy(pos, t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-                else:
-                    self.charity_tb_active = False
+                        else:
+                            if cur_p < self.charity_tb_lowest:
+                                self.charity_tb_lowest = cur_p
+                            if cur_p >= (self.charity_tb_lowest * 1.0010):
+                                self.charity_tb_active = False
+                                self.charity_tb_lowest = 0.0
+                                self.charity_trade_inflight = True
+                                asyncio.create_task(self._dispatch_special_wallet_buy("CHARITY", self.charity_wallet_address, trade_amt, max_slots, cur_p))
+                    else:
+                        self.charity_tb_active = False
 
     async def db_save_commodity_state(self):
         try:
@@ -8162,6 +8248,10 @@ async def self_keep_alive_ping():
                     bot.owner_real_capital = new_owner_cap_loop
             except Exception:
                 pass
+            try:
+                await asyncio.to_thread(bot.sync_special_wallet_balances_sync)
+            except Exception:
+                pass
             if w3_deploy:
                 for w_conn in list(set(manager.connection_wallets.values())):
                     if Web3.is_address(w_conn):
@@ -8331,6 +8421,10 @@ async def startup_event():
                 bot.total_user_capital = round(max(bot.total_user_capital, bot.owner_real_capital), 2)
             bot.recalc_bot_usdt_balance()
             bot.check_and_trigger_fund_tiers()
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(bot.sync_special_wallet_balances_sync)
     except Exception:
         pass
     asyncio.create_task(self_keep_alive_ping())
