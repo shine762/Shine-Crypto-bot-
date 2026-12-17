@@ -2770,7 +2770,7 @@ class UltraQuantSpotBot:
             unrealized_pnl = current_val - all_invested
             pnl_pct = (unrealized_pnl / all_invested) * 100.0
 
-        alloc_pct = round(self.round_allocations.get(self.active_round, 0.08) * 100.0, 2)
+        alloc_pct = 100.0 if self.active_round in (9, 10) else round(self.round_allocations.get(self.active_round, 0.08) * 100.0, 2)
         combined_entry = (all_invested / all_sol) if all_sol > 0 else 0.0
 
         def calc_bot_ts_state(pos_list, rules, floor_mult):
