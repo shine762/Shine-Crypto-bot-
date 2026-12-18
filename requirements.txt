@@ -1,3 +1,5 @@
 fastapi[standard]
 uvicorn
 aiohttp
+web3
+eth-account
