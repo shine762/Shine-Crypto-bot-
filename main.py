@@ -356,6 +356,8 @@ class UltraQuantSpotBot:
         self.singularity_tb_lowest = 0.0
         self.singularity_last_ref_price = 0.0
         self.user_claim_epochs = {}
+        self.used_principal_txs = set()
+        self.used_wallet_change_sigs = set()
         self.owner_real_capital = 0.0
         self.owner_bot_max_capital = 100000.0
 
@@ -616,6 +618,7 @@ class UltraQuantSpotBot:
                 {"inputs": [{"internalType": "bytes", "name": "path", "type": "bytes"}, {"internalType": "uint256", "name": "amountIn", "type": "uint256"}], "name": "quoteExactInput", "outputs": [{"internalType": "uint256", "name": "amountOut", "type": "uint256"}, {"internalType": "uint160[]", "name": "sqrtPriceX96AfterList", "type": "uint160[]"}, {"internalType": "uint32[]", "name": "initializedTicksCrossedList", "type": "uint32[]"}, {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"}], "stateMutability": "nonpayable", "type": "function"}
             ]
             vault_abi = [
+                {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "reservedManualTotals", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint24", "name": "_fee", "type": "uint24"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwap", "outputs": [], "stateMutability": "nonpayable", "type": "function"},
                 {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "bytes", "name": "_path", "type": "bytes"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwapMulti", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
             ]
@@ -635,7 +638,12 @@ class UltraQuantSpotBot:
                 amount_in_wei = amount_in_wei - owner_fee_wei
             if amount_in_wei <= 0:
                 return {"status": "SKIPPED_ZERO", "txHash": ""}
-            vault_bal_wei = int(in_contract.functions.balanceOf(vault_cs).call())
+            vault_total_wei = int(in_contract.functions.balanceOf(vault_cs).call())
+            try:
+                reserved_manual_wei = int(w3_deploy.eth.contract(address=vault_cs, abi=vault_abi).functions.reservedManualTotals(token_in).call())
+            except Exception:
+                reserved_manual_wei = 0
+            vault_bal_wei = max(0, vault_total_wei - reserved_manual_wei)
             if vault_bal_wei < (amount_in_wei + owner_fee_wei):
                 if vault_bal_wei <= owner_fee_wei:
                     return {"status": "INSUFFICIENT_VAULT_BAL", "txHash": ""}
@@ -7103,10 +7111,32 @@ async def request_verified_wallet_change(request: Request):
             return {"success": False, "error": "Signed ownership message from current wallet is required"}
         if f"old: {old_low}" not in msg_text.lower() or f"new: {new_low}" not in msg_text.lower():
             return {"success": False, "error": "Signed payload mismatch"}
+        ts_line = ""
+        for _ln in msg_text.splitlines():
+            if _ln.strip().lower().startswith("timestamp:"):
+                ts_line = _ln.split(":", 1)[1].strip()
+                break
+        if not ts_line:
+            return {"success": False, "error": "Signed timestamp is required"}
+        try:
+            _iso_clean = ts_line[:-1] + "+00:00" if ts_line.endswith("Z") else ts_line
+            _signed_dt = datetime.fromisoformat(_iso_clean)
+            if _signed_dt.tzinfo is None:
+                _signed_dt = _signed_dt.replace(tzinfo=timezone.utc)
+            if abs((datetime.now(timezone.utc) - _signed_dt).total_seconds()) > 600:
+                return {"success": False, "error": "Signed wallet change request expired"}
+        except Exception:
+            return {"success": False, "error": "Invalid signed timestamp format"}
+        sig_key = sig.lower()
+        if sig_key in getattr(bot, "used_wallet_change_sigs", set()):
+            return {"success": False, "error": "Signature already used"}
         from eth_account.messages import encode_defunct
         recovered = w3_deploy.eth.account.recover_message(encode_defunct(text=msg_text), signature=sig)
         if str(recovered or "").lower() != old_low:
             return {"success": False, "error": "Only the verified owner of the old wallet can authorize a receiving wallet change"}
+        if not hasattr(bot, "used_wallet_change_sigs"):
+            bot.used_wallet_change_sigs = set()
+        bot.used_wallet_change_sigs.add(sig_key)
         bot.wallet_payout_overrides[old_low] = new_low
         if old_low in bot.wallet_manual_pnl:
             bot.wallet_manual_pnl[new_low] = round(bot.wallet_manual_pnl.get(new_low, 0.0) + bot.wallet_manual_pnl.pop(old_low, 0.0), 4)
@@ -7249,6 +7279,9 @@ async def airdrop_buy_product(request: Request):
         qty = min(1000, max(1, int(body.get("qty") or 1)))
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, wallet):
+            return {"success": False, "error": "Wallet session signature required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_buy_locked(wallet, prod_id, qty)
     except Exception as e:
@@ -7319,6 +7352,9 @@ async def airdrop_sell_product(request: Request):
         hold_id = str(body.get("holdId") or "").strip()
         if not wallet or not Web3.is_address(wallet):
             return {"success": False, "error": "Valid wallet required"}
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, wallet):
+            return {"success": False, "error": "Wallet session signature required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_sell_locked(wallet, idx, hold_id)
     except Exception as e:
@@ -7405,6 +7441,9 @@ async def airdrop_physical_claim(request: Request):
         claim_qty = max(1, int(body.get("quantity") or 1))
         if not wallet or not Web3.is_address(wallet) or not phone or not ship_addr:
             return {"success": False, "error": "Valid wallet, mobile no and shipping address are required"}
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, wallet):
+            return {"success": False, "error": "Wallet session signature required"}
         async with get_airdrop_lock(wallet):
             return await _airdrop_physical_claim_locked(wallet, idx, hold_id, full_name, phone, ship_addr, prod_override, courier_mode, claim_qty)
     except Exception as e:
@@ -7570,6 +7609,12 @@ async def confirm_principal_claim(request: Request):
         if not Web3.is_address(wallet_raw) or not tx_hash.startswith("0x") or len(tx_hash) != 66:
             return {"success": False, "error": "Valid wallet and txHash required"}
         w_low = wallet_raw.lower()
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, w_low):
+            return {"success": False, "error": "Wallet session signature required"}
+        tx_low = tx_hash.lower()
+        if tx_low in getattr(bot, "used_principal_txs", set()):
+            return {"success": False, "error": "Transaction already processed"}
         if w3_deploy:
             receipt = await asyncio.to_thread(w3_deploy.eth.get_transaction_receipt, tx_hash)
             st_val = receipt.get("status", 0) if isinstance(receipt, dict) else getattr(receipt, "status", 0)
@@ -7578,6 +7623,41 @@ async def confirm_principal_claim(request: Request):
             tx_to = str(receipt.get("to") if isinstance(receipt, dict) else getattr(receipt, "to", "")).lower()
             if tx_to != bot.shine_vault_address.lower():
                 return {"success": False, "error": "Transaction target mismatch"}
+            tx_from = str((receipt.get("from") if isinstance(receipt, dict) else getattr(receipt, "from", "")) or "").lower()
+            if not tx_from:
+                try:
+                    tx_obj = await asyncio.to_thread(w3_deploy.eth.get_transaction, tx_hash)
+                    tx_from = str((tx_obj.get("from") if isinstance(tx_obj, dict) else getattr(tx_obj, "from", "")) or "").lower()
+                except Exception:
+                    tx_from = ""
+            if tx_from != w_low:
+                return {"success": False, "error": "Transaction sender does not match wallet"}
+            claim_topic0 = Web3.keccak(text="BotPrincipalClaimed(address,uint256,uint256)").hex().lower()
+            if not claim_topic0.startswith("0x"):
+                claim_topic0 = "0x" + claim_topic0
+            expected_topic1 = "0x" + w_low[2:].rjust(64, "0")
+            matched_event = False
+            logs_list = receipt.get("logs") if isinstance(receipt, dict) else (getattr(receipt, "logs", []) or [])
+            for lg in logs_list:
+                lg_addr = str((lg.get("address") if isinstance(lg, dict) else getattr(lg, "address", "")) or "").lower()
+                if lg_addr != bot.shine_vault_address.lower():
+                    continue
+                topics = lg.get("topics") if isinstance(lg, dict) else (getattr(lg, "topics", []) or [])
+                if len(topics) >= 2:
+                    t0 = topics[0].hex().lower() if hasattr(topics[0], "hex") else str(topics[0]).lower()
+                    t1 = topics[1].hex().lower() if hasattr(topics[1], "hex") else str(topics[1]).lower()
+                    if not t0.startswith("0x"):
+                        t0 = "0x" + t0
+                    if not t1.startswith("0x"):
+                        t1 = "0x" + t1
+                    if t0 == claim_topic0 and t1 == expected_topic1:
+                        matched_event = True
+                        break
+            if not matched_event:
+                return {"success": False, "error": "BotPrincipalClaimed event not found for wallet"}
+        if not hasattr(bot, "used_principal_txs"):
+            bot.used_principal_txs = set()
+        bot.used_principal_txs.add(tx_low)
         claimed_usd = 0.0
         if w3_deploy and bot.shine_vault_address:
             try:
@@ -7651,6 +7731,9 @@ async def create_claim_voucher(request: Request):
         if not Web3.is_address(wallet_raw):
             return {"error": "Invalid wallet address"}
         w_lower = wallet_raw.lower()
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, w_lower):
+            return {"error": "Wallet session signature required"}
         user_addr = Web3.to_checksum_address(wallet_raw)
         vault_addr = Web3.to_checksum_address(bot.shine_vault_address)
 
