@@ -1,5 +1,6 @@
 fastapi[standard]
 uvicorn
 aiohttp
-web3
-eth-account
+web3==7.16.0
+eth-account>=0.13.6,<0.14
+websockets>=13.0,<16.0
