@@ -8542,7 +8542,7 @@ async def cleanup_all_bots_24h_history():
 
 async def self_keep_alive_ping():
     await asyncio.sleep(5)
-    render_health_url = "https://shine-crypto-bot.onrender.com/health"
+    render_health_url = os.environ.get("PUBLIC_HEALTH_URL", "https://shine-crypto-bot.fastapicloud.dev/health")
     timeout = aiohttp.ClientTimeout(total=10)
     while True:
         bot.is_standby_backup = False
