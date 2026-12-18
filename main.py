@@ -8,7 +8,7 @@ import random
 import time
 from datetime import datetime, timezone, timedelta
 import aiohttp
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 import math
@@ -2916,16 +2916,20 @@ class UltraQuantSpotBot:
             ai_thoughts = "Engine is paused. Tap RUNNING to resume automated market scan and execution."
         elif self.cooldown_remaining > 0:
             ai_thoughts = f"Previous profit secured! Engine is cooling down for {self.cooldown_remaining}s before next entry."
+        elif self.live_price <= 0:
+            ai_thoughts = "Syncing live market price feed and orderbook liquidity..."
         elif len(regular_pos) == 0:
             if self.whale_sentiment == "BEARISH":
-                ai_thoughts = f"Institutional selling pressure detected ({self.whale_orderflow_ratio}% sell volume). Holding dry powder safely."
+                sell_ratio = round(max(0.0, 100.0 - float(self.whale_orderflow_ratio or 50.0)), 1)
+                ai_thoughts = f"Institutional selling pressure detected ({sell_ratio}% sell volume) at ${round(self.live_price, 2)}. Holding dry powder safely."
             else:
                 target_dip_val = round(self.live_price * 0.982, 2)
                 ai_thoughts = f"Scanning orderbook: Current price is ${round(self.live_price, 2)} with {self.whale_orderflow_ratio}% Buy Volume. Waiting for dip confirmation near ${target_dip_val}."
         else:
-            last_entry = regular_pos[-1]["entryPrice"]
-            if self.live_price > self.avg_entry_price:
-                ai_thoughts = f"Position in profit! Avg entry ${round(self.avg_entry_price, 2)}, live price ${round(self.live_price, 2)}. Dynamic Trailing Stop tracking peak."
+            last_entry = round(float(regular_pos[-1].get("entryPrice", self.live_price)), 2)
+            eff_avg_entry = round((reg_inv / reg_sol) if reg_sol > 0 else float(self.avg_entry_price or last_entry), 2)
+            if self.live_price > eff_avg_entry:
+                ai_thoughts = f"Position in profit! Avg entry ${eff_avg_entry}, live price ${round(self.live_price, 2)}. Dynamic Trailing Stop tracking peak."
             else:
                 ai_thoughts = f"Market trading below entry (${last_entry}). DCA Trailing Buy radar armed for confirmed rebound."
 
@@ -7003,6 +7007,46 @@ def get_bot_status(wallet: str = ""):
 @app.get("/api/predictions")
 def get_predictions_api():
     return {"predictions": bot.get_whale_predictions(), "prices": bot.token_prices}
+
+@app.get("/api/tts")
+async def get_tts_audio(text: str = "Scanning live market orderflow"):
+    import urllib.parse
+    clean_text = " ".join(str(text or "").replace("_", " ").strip().split())[:450]
+    if not clean_text:
+        clean_text = "Scanning live market orderflow."
+    chunks = []
+    cur = ""
+    for w in clean_text.split(" "):
+        if len(cur) + len(w) + 1 <= 180:
+            cur = (cur + " " + w).strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = w
+    if cur:
+        chunks.append(cur)
+    audio_parts = []
+    timeout = aiohttp.ClientTimeout(total=10)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for chunk in chunks:
+            q = urllib.parse.quote(chunk)
+            tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q={q}"
+            try:
+                async with session.get(tts_url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if data:
+                            audio_parts.append(data)
+            except Exception:
+                pass
+    if audio_parts:
+        return Response(
+            content=b"".join(audio_parts),
+            media_type="audio/mpeg",
+            headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"}
+        )
+    return Response(status_code=204)
 
 @app.get("/api/auth/nonce/{wallet}")
 async def get_auth_nonce(wallet: str):
