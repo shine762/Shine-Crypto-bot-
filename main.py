@@ -220,6 +220,13 @@ class UltraQuantSpotBot:
         self.pending_dex_prompts = []
         self.maintenance_mode = {"enabled": False, "title": "System Under Maintenance", "message": "We are performing a scheduled upgrade to improve performance and security. Please check back shortly.", "eta": "", "updatedAt": ""}
         self.promo_card = {"enabled": False, "id": "", "title": "", "message": "", "imageUrl": "", "buttonText": "Open Link", "linkUrl": "", "updatedAt": ""}
+        self.inactive_accounts = {}
+        self.security_logs = []
+        self.frozen_wallets = {}
+        self.blocked_ips = {}
+        self.failed_admin_attempts = {}
+        self.ip_req_buckets = {}
+        self.sentinel_status = {"active": True, "lastCheck": "", "anomalies": 0, "lastMessage": "All systems normal"}
         self.wallet_payout_overrides = {}
         self.is_render_primary = True
         self.is_standby_backup = False
@@ -1843,6 +1850,27 @@ class UltraQuantSpotBot:
                                     if lbl_raw.startswith("{"):
                                         try:
                                             self.promo_card.update(json.loads(lbl_raw))
+                                        except Exception:
+                                            pass
+                                    continue
+                                elif p_id == "SYSTEM_INACTIVE_ACCOUNTS":
+                                    if lbl_raw.startswith("{"):
+                                        try:
+                                            self.inactive_accounts = json.loads(lbl_raw)
+                                        except Exception:
+                                            pass
+                                    continue
+                                elif p_id == "SYSTEM_SECURITY_LOGS":
+                                    if lbl_raw.startswith("["):
+                                        try:
+                                            self.security_logs = json.loads(lbl_raw)[-150:]
+                                        except Exception:
+                                            pass
+                                    continue
+                                elif p_id == "SYSTEM_FROZEN_WALLETS":
+                                    if lbl_raw.startswith("{"):
+                                        try:
+                                            self.frozen_wallets = json.loads(lbl_raw)
                                         except Exception:
                                             pass
                                     continue
@@ -7111,6 +7139,271 @@ async def set_promo_card(request: Request):
     await manager.broadcast(bot.get_state())
     return {"ok": True, "promoCard": bot.promo_card}
 
+def _client_ip(request: Request) -> str:
+    fwd = str(request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return (fwd or str(getattr(request.client, "host", "") or "unknown"))[:64]
+
+def _log_security_event(severity: str, event_type: str, details: str, ip: str = "", wallet: str = ""):
+    ev = {"ts": datetime.now(timezone.utc).isoformat(), "severity": severity, "type": event_type, "ip": str(ip or "")[:64], "wallet": str(wallet or "").lower()[:64], "details": str(details or "")[:280]}
+    bot.security_logs.append(ev)
+    if len(bot.security_logs) > 150:
+        bot.security_logs = bot.security_logs[-150:]
+    try:
+        asyncio.create_task(_save_system_row("SYSTEM_SECURITY_LOGS", bot.security_logs))
+    except Exception:
+        pass
+
+def _is_ip_blocked(ip: str) -> bool:
+    exp = float(bot.blocked_ips.get(ip, 0) or 0)
+    if exp > time.time():
+        return True
+    bot.blocked_ips.pop(ip, None)
+    return False
+
+def _record_failed_admin(ip: str, path: str = ""):
+    now = time.time()
+    arr = [t for t in bot.failed_admin_attempts.get(ip, []) if now - t < 600]
+    arr.append(now)
+    bot.failed_admin_attempts[ip] = arr
+    if len(arr) >= 5:
+        bot.blocked_ips[ip] = now + 600
+        _log_security_event("HIGH", "IP_LOCKED_OUT", f"5+ failed admin key attempts on {path}; blocked 10m.", ip=ip)
+    else:
+        _log_security_event("MEDIUM", "ADMIN_AUTH_FAIL", f"Failed admin key attempt ({len(arr)}/5) on {path}.", ip=ip)
+
+def _is_wallet_frozen(wallet: str) -> bool:
+    w = str(wallet or "").lower().strip()
+    return bool(w and w in bot.frozen_wallets)
+
+def _touch_wallet_activity(wallet: str, reason: str = "open"):
+    w = str(wallet or "").lower().strip()
+    if not (w.startswith("0x") and len(w) == 42):
+        return None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rec = bot.inactive_accounts.get(w) or {"wallet": w, "lastActivityAt": now_iso, "status": "ACTIVE", "warningSentAt": "", "warningDeadlineAt": "", "movedAmountUsdt": 0.0, "movedAt": "", "reclaimRequestedAt": "", "reclaimSig": "", "reclaimMsg": "", "reclaimedAt": ""}
+    rec["lastActivityAt"] = now_iso
+    if rec.get("status") == "WARNING_SENT":
+        rec["status"] = "ACTIVE"
+        rec["warningSentAt"] = ""
+        rec["warningDeadlineAt"] = ""
+    bot.inactive_accounts[w] = rec
+    try:
+        asyncio.create_task(_save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts))
+    except Exception:
+        pass
+    return rec
+
+def _days_since_iso(iso_str: str) -> int:
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+    except Exception:
+        return 0
+
+@app.post("/api/account/heartbeat")
+async def account_heartbeat(request: Request):
+    ip = _client_ip(request)
+    if _is_ip_blocked(ip):
+        return Response(content=json.dumps({"ok": False, "securityWarning": True, "error": "Too many suspicious requests. Temporarily blocked."}), status_code=429, media_type="application/json")
+    body = await request.json()
+    w = str(body.get("wallet") or "").lower().strip()
+    if not (w.startswith("0x") and len(w) == 42):
+        return {"ok": False, "error": "Invalid wallet address"}
+    rec = _touch_wallet_activity(w, "heartbeat")
+    return {"ok": True, "account": rec, "frozen": _is_wallet_frozen(w), "frozenReason": (bot.frozen_wallets.get(w) or {}).get("reason", "") if _is_wallet_frozen(w) else ""}
+
+@app.post("/api/account/reclaim-request")
+async def submit_charity_reclaim(request: Request):
+    ip = _client_ip(request)
+    if _is_ip_blocked(ip):
+        return Response(content=json.dumps({"ok": False, "securityWarning": True, "error": "Temporarily blocked for security review."}), status_code=429, media_type="application/json")
+    body = await request.json()
+    w, sig, msg_text = str(body.get("wallet") or "").lower().strip(), str(body.get("signature") or "").strip(), str(body.get("message") or "").strip()
+    if not (w.startswith("0x") and len(w) == 42) or not sig or not msg_text:
+        return Response(content=json.dumps({"ok": False, "error": "Wallet, message, and signature are required."}), status_code=400, media_type="application/json")
+    if _is_wallet_frozen(w):
+        return Response(content=json.dumps({"ok": False, "securityWarning": True, "error": "This wallet is frozen inside the app for security review."}), status_code=403, media_type="application/json")
+    rec = bot.inactive_accounts.get(w)
+    if not rec or rec.get("status") != "CHARITY_MOVED":
+        return Response(content=json.dumps({"ok": False, "error": "No moved charity balance found for this wallet."}), status_code=404, media_type="application/json")
+    try:
+        from eth_account.messages import encode_defunct
+        recovered = w3_deploy.eth.account.recover_message(encode_defunct(text=msg_text), signature=sig)
+        if str(recovered or "").lower() != w:
+            _log_security_event("HIGH", "RECLAIM_SIG_MISMATCH", "Signature mismatch on charity reclaim request.", ip=ip, wallet=w)
+            return Response(content=json.dumps({"ok": False, "securityWarning": True, "error": "Signature mismatch! Suspicious attempt has been logged."}), status_code=403, media_type="application/json")
+    except Exception:
+        return Response(content=json.dumps({"ok": False, "error": "Invalid signature format."}), status_code=400, media_type="application/json")
+    rec["status"] = "RECLAIM_PENDING"
+    rec["reclaimRequestedAt"] = datetime.now(timezone.utc).isoformat()
+    rec["reclaimSig"] = sig[:160]
+    rec["reclaimMsg"] = msg_text[:240]
+    rec["reclaimNote"] = str(body.get("note") or "").strip()[:240]
+    await _save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts)
+    _log_security_event("LOW", "RECLAIM_REQUESTED", f"Verified reclaim request (${rec.get('movedAmountUsdt', 0):.2f} USDT).", ip=ip, wallet=w)
+    return {"ok": True, "account": rec}
+
+@app.get("/api/admin/inactive")
+async def admin_list_inactive(request: Request, adminKey: str = ""):
+    ip = _client_ip(request)
+    if _is_ip_blocked(ip):
+        return Response(content=json.dumps({"ok": False, "error": "IP temporarily locked."}), status_code=429, media_type="application/json")
+    if not _check_admin_key_str(str(adminKey or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/inactive")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    out = []
+    for w, rec in bot.inactive_accounts.items():
+        item = dict(rec)
+        item["daysInactive"] = _days_since_iso(rec.get("lastActivityAt", ""))
+        item["eligible1Y"] = item["daysInactive"] >= 365
+        out.append(item)
+    out.sort(key=lambda x: (-x["daysInactive"], x.get("status", "")))
+    return {"ok": True, "accounts": out, "charityPool": round(bot.charity_5pct_pool, 6)}
+
+@app.post("/api/admin/inactive/warn")
+async def admin_warn_inactive(request: Request):
+    ip = _client_ip(request)
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/inactive/warn")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    w = str(body.get("wallet") or "").lower().strip()
+    rec = bot.inactive_accounts.get(w)
+    if not rec:
+        return Response(content=json.dumps({"ok": False, "error": "Account not found."}), status_code=404, media_type="application/json")
+    now_dt = datetime.now(timezone.utc)
+    rec["status"], rec["warningSentAt"], rec["warningDeadlineAt"] = "WARNING_SENT", now_dt.isoformat(), (now_dt + timedelta(days=30)).isoformat()
+    await _save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts)
+    _log_security_event("LOW", "INACTIVE_WARNING_SENT", "30-day inactivity warning sent.", ip=ip, wallet=w)
+    return {"ok": True, "account": rec}
+
+@app.post("/api/admin/inactive/cancel-warning")
+async def admin_cancel_warning(request: Request):
+    ip = _client_ip(request)
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/inactive/cancel-warning")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    w = str(body.get("wallet") or "").lower().strip()
+    rec = bot.inactive_accounts.get(w)
+    if not rec:
+        return Response(content=json.dumps({"ok": False, "error": "Account not found."}), status_code=404, media_type="application/json")
+    rec["status"], rec["warningSentAt"], rec["warningDeadlineAt"] = "ACTIVE", "", ""
+    await _save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts)
+    return {"ok": True, "account": rec}
+
+@app.post("/api/admin/inactive/move-charity")
+async def admin_move_inactive_to_charity(request: Request):
+    ip = _client_ip(request)
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/inactive/move-charity")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    w, amt = str(body.get("wallet") or "").lower().strip(), max(0.0, round(float(body.get("amountUsdt") or 0.0), 4))
+    rec = bot.inactive_accounts.get(w)
+    if not rec or rec.get("status") != "WARNING_SENT" or amt <= 0:
+        return Response(content=json.dumps({"ok": False, "error": "Send 30-day warning first and enter amount > 0."}), status_code=400, media_type="application/json")
+    rec["status"], rec["movedAmountUsdt"], rec["movedAt"] = "CHARITY_MOVED", amt, datetime.now(timezone.utc).isoformat()
+    bot.charity_5pct_pool = round(bot.charity_5pct_pool + amt, 6)
+    await _save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts)
+    asyncio.create_task(bot.db_sync_state(force=True))
+    _log_security_event("MEDIUM", "INACTIVE_MOVED_CHARITY", f"Moved ${amt:.2f} USDT inactive ledger balance to Charity Reserve.", ip=ip, wallet=w)
+    return {"ok": True, "account": rec, "charityPool": round(bot.charity_5pct_pool, 6)}
+
+@app.post("/api/admin/inactive/approve-reclaim")
+async def admin_approve_reclaim(request: Request):
+    ip = _client_ip(request)
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/inactive/approve-reclaim")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    w = str(body.get("wallet") or "").lower().strip()
+    rec = bot.inactive_accounts.get(w)
+    if not rec or rec.get("status") != "RECLAIM_PENDING":
+        return Response(content=json.dumps({"ok": False, "error": "No pending reclaim request."}), status_code=404, media_type="application/json")
+    amt = float(rec.get("movedAmountUsdt") or 0.0)
+    bot.charity_5pct_pool = round(max(0.0, bot.charity_5pct_pool - amt), 6)
+    rec["status"] = "RECLAIMED"
+    rec["reclaimedAt"] = rec["lastActivityAt"] = datetime.now(timezone.utc).isoformat()
+    await _save_system_row("SYSTEM_INACTIVE_ACCOUNTS", bot.inactive_accounts)
+    asyncio.create_task(bot.db_sync_state(force=True))
+    _log_security_event("LOW", "RECLAIM_APPROVED", f"Approved refund of ${amt:.2f} USDT from Charity Reserve.", ip=ip, wallet=w)
+    return {"ok": True, "account": rec, "charityPool": round(bot.charity_5pct_pool, 6)}
+
+@app.get("/api/admin/security")
+async def admin_get_security(request: Request, adminKey: str = ""):
+    ip = _client_ip(request)
+    if _is_ip_blocked(ip):
+        return Response(content=json.dumps({"ok": False, "error": "IP temporarily locked."}), status_code=429, media_type="application/json")
+    if not _check_admin_key_str(str(adminKey or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/security")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    active_blocks = {k: int(v - time.time()) for k, v in bot.blocked_ips.items() if v > time.time()}
+    return {"ok": True, "sentinelStatus": bot.sentinel_status, "logs": list(reversed(bot.security_logs[-80:])), "frozenWallets": bot.frozen_wallets, "blockedIps": active_blocks}
+
+@app.post("/api/admin/security/freeze")
+async def admin_freeze_wallet(request: Request):
+    ip = _client_ip(request)
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        _record_failed_admin(ip, "/api/admin/security/freeze")
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    w, freeze = str(body.get("wallet") or "").lower().strip(), bool(body.get("freeze", True))
+    if not (w.startswith("0x") and len(w) == 42):
+        return Response(content=json.dumps({"ok": False, "error": "Invalid wallet address."}), status_code=400, media_type="application/json")
+    if freeze:
+        reason = str(body.get("reason") or "Security review hold").strip()[:160]
+        bot.frozen_wallets[w] = {"reason": reason, "frozenAt": datetime.now(timezone.utc).isoformat()}
+        _log_security_event("HIGH", "WALLET_FROZEN", f"Frozen inside app: {reason}", ip=ip, wallet=w)
+    else:
+        bot.frozen_wallets.pop(w, None)
+        _log_security_event("LOW", "WALLET_UNFROZEN", "Wallet unfrozen by admin.", ip=ip, wallet=w)
+    await _save_system_row("SYSTEM_FROZEN_WALLETS", bot.frozen_wallets)
+    return {"ok": True, "frozenWallets": bot.frozen_wallets}
+
+@app.post("/api/admin/security/unblock-ip")
+async def admin_unblock_ip(request: Request):
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    target_ip = str(body.get("ip") or "").strip()
+    bot.blocked_ips.pop(target_ip, None)
+    bot.failed_admin_attempts.pop(target_ip, None)
+    _log_security_event("LOW", "IP_UNBLOCKED", f"Admin unblocked IP {target_ip}.", ip=target_ip)
+    return {"ok": True}
+
+@app.post("/api/admin/security/clear-logs")
+async def admin_clear_security_logs(request: Request):
+    body = await request.json()
+    if not _check_admin_key_str(str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")):
+        return Response(content=json.dumps({"ok": False, "error": "Invalid Admin Key"}), status_code=401, media_type="application/json")
+    bot.security_logs = []
+    await _save_system_row("SYSTEM_SECURITY_LOGS", [])
+    return {"ok": True}
+
+async def run_security_sentinel_watchdog():
+    while True:
+        try:
+            issues = []
+            if not math.isfinite(float(bot.live_price or 0)) or float(bot.live_price or 0) < 0:
+                issues.append("Abnormal live_price detected")
+            if float(bot.usdt_balance or 0) < -0.01 or float(bot.charity_5pct_pool or 0) < -0.01:
+                issues.append("Negative pool/balance integrity anomaly")
+            if issues:
+                bot.sentinel_status["anomalies"] = int(bot.sentinel_status.get("anomalies", 0)) + 1
+                bot.sentinel_status["lastMessage"] = "; ".join(issues)
+                bot.is_paused = True
+                _log_security_event("CRITICAL", "INTEGRITY_ALERT", f"Watchdog auto-paused bots: {'; '.join(issues)}")
+                await manager.broadcast(bot.get_state())
+            else:
+                bot.sentinel_status["lastMessage"] = "Integrity OK — monitoring active"
+            bot.sentinel_status["lastCheck"] = datetime.now(timezone.utc).isoformat()
+        except Exception:
+            pass
+        await asyncio.sleep(30)
+
 @app.get("/api/tts")
 async def get_tts_audio(text: str = "Scanning live market orderflow"):
     import urllib.parse
@@ -9264,6 +9557,7 @@ async def startup_event():
     asyncio.create_task(run_backend_price_feed())
     asyncio.create_task(run_multi_whale_prediction_study())
     asyncio.create_task(cleanup_all_bots_24h_history())
+    asyncio.create_task(run_security_sentinel_watchdog())
 
 try:
     import solcx
