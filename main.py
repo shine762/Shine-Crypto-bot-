@@ -218,6 +218,8 @@ class UltraQuantSpotBot:
         self.last_dex_tx_hash = ""
         self.last_dex_error = ""
         self.pending_dex_prompts = []
+        self.maintenance_mode = {"enabled": False, "title": "System Under Maintenance", "message": "We are performing a scheduled upgrade to improve performance and security. Please check back shortly.", "eta": "", "updatedAt": ""}
+        self.promo_card = {"enabled": False, "id": "", "title": "", "message": "", "imageUrl": "", "buttonText": "Open Link", "linkUrl": "", "updatedAt": ""}
         self.wallet_payout_overrides = {}
         self.is_render_primary = True
         self.is_standby_backup = False
@@ -1830,6 +1832,20 @@ class UltraQuantSpotBot:
 
                                 if p_id == "ID1_STATE":
                                     continue
+                                elif p_id == "SYSTEM_MAINTENANCE_MODE":
+                                    if lbl_raw.startswith("{"):
+                                        try:
+                                            self.maintenance_mode.update(json.loads(lbl_raw))
+                                        except Exception:
+                                            pass
+                                    continue
+                                elif p_id == "SYSTEM_PROMO_CARD":
+                                    if lbl_raw.startswith("{"):
+                                        try:
+                                            self.promo_card.update(json.loads(lbl_raw))
+                                        except Exception:
+                                            pass
+                                    continue
                                 elif p_id == "GLOBAL_DIV_STATE":
                                     self.win_trade_counter = int(p.get("sub_trade") or 0)
                                     self.upline_9of10_pool = float(p.get("entry_price") or 0.0)
@@ -3240,7 +3256,9 @@ class UltraQuantSpotBot:
             "copySubscribers": user_copy_subs,
             "networkMode": self.network_mode,
             "dexExecutionMode": self.dex_execution_mode,
-            "lastDexTxHash": self.last_dex_tx_hash
+            "lastDexTxHash": self.last_dex_tx_hash,
+            "maintenanceMode": self.maintenance_mode,
+            "promoCard": self.promo_card
         }
 
     def get_round_top_price(self, round_num):
@@ -7016,6 +7034,83 @@ def get_bot_status(wallet: str = ""):
 def get_predictions_api():
     return {"predictions": bot.get_whale_predictions(), "prices": bot.token_prices}
 
+def _check_admin_key_str(provided_key: str) -> bool:
+    expected = os.environ.get("ADMIN_DEPLOY_KEY", "")
+    return bool(expected and provided_key and hmac.compare_digest(provided_key.strip(), expected))
+
+async def _save_system_row(row_id: str, obj: dict):
+    row = {
+        "id": row_id,
+        "round": 0,
+        "sub_trade": 0,
+        "label": json.dumps(obj),
+        "entry_price": 0.0,
+        "sol_amount": 0.0,
+        "invested": 0.0,
+        "is_macro": False,
+        "target_price": 0.0
+    }
+    async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+        async with session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=row) as resp:
+            if resp.status >= 400:
+                txt = await resp.text()
+                print(f"[SYSTEM SAVE ERROR {row_id}] {resp.status}: {txt[:200]}")
+
+@app.get("/api/system/config")
+def get_system_config():
+    return {
+        "maintenanceMode": bot.maintenance_mode,
+        "promoCard": bot.promo_card,
+        "price": bot.live_price,
+        "livePrice": bot.live_price,
+        "isPaused": bot.is_paused
+    }
+
+@app.post("/api/admin/maintenance")
+async def set_maintenance_mode(request: Request):
+    body = await request.json()
+    key = str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")
+    if not _check_admin_key_str(key):
+        return Response(content=json.dumps({"ok": False, "error": "Invalid or missing Admin Key"}), status_code=401, media_type="application/json")
+    enabled = bool(body.get("enabled", False))
+    bot.maintenance_mode = {
+        "enabled": enabled,
+        "title": str(body.get("title") or "System Under Maintenance").strip()[:120],
+        "message": str(body.get("message") or "We are upgrading Shine Crypto systems to serve you better. Please check back shortly.").strip()[:500],
+        "eta": str(body.get("eta") or "").strip()[:80],
+        "updatedAt": datetime.now(timezone.utc).isoformat()
+    }
+    await _save_system_row("SYSTEM_MAINTENANCE_MODE", bot.maintenance_mode)
+    await manager.broadcast(bot.get_state())
+    return {"ok": True, "maintenanceMode": bot.maintenance_mode}
+
+@app.post("/api/admin/promo")
+async def set_promo_card(request: Request):
+    body = await request.json()
+    key = str(body.get("adminKey") or request.headers.get("X-Admin-Key") or "")
+    if not _check_admin_key_str(key):
+        return Response(content=json.dumps({"ok": False, "error": "Invalid or missing Admin Key"}), status_code=401, media_type="application/json")
+    enabled = bool(body.get("enabled", False))
+    raw_link = str(body.get("linkUrl") or "").strip()
+    if raw_link and not (raw_link.startswith("https://") or raw_link.startswith("http://")):
+        raw_link = ""
+    raw_img = str(body.get("imageUrl") or "").strip()
+    if len(raw_img) > 450000:
+        return Response(content=json.dumps({"ok": False, "error": "Image too large (max ~300KB compressed)"}), status_code=400, media_type="application/json")
+    bot.promo_card = {
+        "enabled": enabled,
+        "id": (f"PROMO_{int(time.time() * 1000)}" if enabled else ""),
+        "title": str(body.get("title") or "").strip()[:120],
+        "message": str(body.get("message") or "").strip()[:500],
+        "imageUrl": raw_img,
+        "buttonText": str(body.get("buttonText") or "Open Link").strip()[:40],
+        "linkUrl": raw_link[:300],
+        "updatedAt": datetime.now(timezone.utc).isoformat()
+    }
+    await _save_system_row("SYSTEM_PROMO_CARD", bot.promo_card)
+    await manager.broadcast(bot.get_state())
+    return {"ok": True, "promoCard": bot.promo_card}
+
 @app.get("/api/tts")
 async def get_tts_audio(text: str = "Scanning live market orderflow"):
     import urllib.parse
@@ -7931,9 +8026,19 @@ async def websocket_endpoint(websocket: WebSocket):
                 if action == "PAUSE":
                     if is_admin_req:
                         bot.is_paused = True
+                        asyncio.create_task(bot.db_sync_state(force=True))
+                        await manager.broadcast(bot.get_state())
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": True, "action": "PAUSE", "message": "All bots PAUSED."}}))
+                    else:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "PAUSE", "message": "Invalid Admin Key."}}))
                 elif action == "RESUME":
                     if is_admin_req:
                         bot.is_paused = False
+                        asyncio.create_task(bot.db_sync_state(force=True))
+                        await manager.broadcast(bot.get_state())
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": True, "action": "RESUME", "message": "All bots RESUMED (ONLINE)."}}))
+                    else:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "RESUME", "message": "Invalid Admin Key."}}))
                 elif action in ["SET_WALLET", "CONNECT_WALLET", "SYNC_WALLET"]:
                     w_req = str(msg.get("walletAddress") or "").strip()
                     s_tok = str(msg.get("sessionToken") or "").strip()
@@ -8055,8 +8160,18 @@ async def websocket_endpoint(websocket: WebSocket):
                             bot.check_and_trigger_fund_tiers()
                 elif action == "ADMIN_BOT_BUY":
                     if not is_admin_req:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "ADMIN_BOT_BUY", "message": "Invalid or missing Admin Key."}}))
                         continue
                     b_target = str(msg.get("bot", "HOME")).upper()
+                    def _cnt_pos(bt):
+                        if bt == "HOME": return len(bot.active_positions)
+                        if bt == "HYPER": return len(bot.hyper_positions)
+                        if bt == "MICRO": return len(bot.micro_positions)
+                        if bt == "KILLER2": return len(bot.killer2_positions)
+                        if bt == "KILLER3": return len(bot.killer3_positions)
+                        if bt == "SINGULARITY": return len(bot.singularity_positions)
+                        return len(bot.vip_bot_positions.get(bt.lower(), []))
+                    before_cnt = _cnt_pos(b_target)
                     if b_target == "HOME":
                         bot.execute_buy(is_sub_trade=True)
                     elif b_target == "HYPER":
@@ -8072,8 +8187,16 @@ async def websocket_endpoint(websocket: WebSocket):
                         bot.execute_singularity_buy(engine_idx=e_idx)
                     elif b_target in {"K7", "K8", "K9", "K10", "K11", "K12"}:
                         bot.execute_vip_bot_buy(b_target.lower())
+                    after_cnt = _cnt_pos(b_target)
+                    await manager.broadcast(bot.get_state())
+                    if after_cnt > before_cnt:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": True, "action": "ADMIN_BOT_BUY", "bot": b_target, "message": f"{b_target} BUY executed successfully."}}))
+                    else:
+                        reason = "Bot paused" if bot.is_paused else (f"Insufficient USDT (${bot.usdt_balance:.2f})" if bot.usdt_balance < bot.get_min_order_size() else "Slot full, round locked (R9/R10), or capital below bot minimum")
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "ADMIN_BOT_BUY", "bot": b_target, "message": f"{b_target} BUY skipped: {reason}."}}))
                 elif action == "ADMIN_BOT_SELL":
                     if not is_admin_req:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "ADMIN_BOT_SELL", "message": "Invalid or missing Admin Key."}}))
                         continue
                     b_target = str(msg.get("bot", "HOME")).upper()
                     t_pos_id = str(msg.get("posId", "")).upper()
@@ -8112,8 +8235,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             if str(p.get("id", "")).upper() == t_pos_id:
                                 bot.execute_vip_bot_sell(b_target.lower(), p, force=True)
                                 break
+                    await manager.broadcast(bot.get_state())
+                    await websocket.send_text(json.dumps({"adminResult": {"ok": True, "action": "ADMIN_BOT_SELL", "bot": b_target, "message": f"{b_target} position {t_pos_id} closed."}}))
                 elif action == "ADMIN_BOT_SELL_ALL":
                     if not is_admin_req:
+                        await websocket.send_text(json.dumps({"adminResult": {"ok": False, "action": "ADMIN_BOT_SELL_ALL", "message": "Invalid or missing Admin Key."}}))
                         continue
                     b_target = str(msg.get("bot", "HOME")).upper()
                     if b_target == "HOME":
@@ -8137,6 +8263,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     elif b_target in {"K7", "K8", "K9", "K10", "K11", "K12"}:
                         for p in list(bot.vip_bot_positions.get(b_target.lower(), [])):
                             bot.execute_vip_bot_sell(b_target.lower(), p, force=True)
+                    await manager.broadcast(bot.get_state())
+                    await websocket.send_text(json.dumps({"adminResult": {"ok": True, "action": "ADMIN_BOT_SELL_ALL", "bot": b_target, "message": f"All {b_target} positions sell command executed."}}))
                 elif action == "EDIT_ORDER_PRICE":
                     if not sock_w or not _ws_wallet_authorized(sock_w):
                         await websocket.send_text(json.dumps({"tradeError": "Please connect your wallet first."}))
