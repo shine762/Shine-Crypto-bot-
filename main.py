@@ -8725,6 +8725,405 @@ async def self_keep_alive_ping():
             pass
         await asyncio.sleep(45)
 
+# === SHINE_MEDIA_AND_EID_SYSTEM_START ===
+import base64 as _b64_media
+
+ALLOWED_MEDIA_SLOTS = {
+    "education", "healthcare", "food", "orphanage", "women_hub",
+    "airdrop_chain", "airdrop_chest", "eid_banner"
+}
+ALLOWED_IMAGE_MIMES = {
+    "image/webp": "webp",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg"
+}
+MEDIA_BUCKET = os.environ.get("SUPABASE_MEDIA_BUCKET", "shine-media")
+MAX_MEDIA_BYTES = 2 * 1024 * 1024
+_site_media_cache = {"data": {}, "ts": 0.0}
+_eid_campaign_cache = {"data": None, "ts": 0.0}
+
+def _is_valid_admin_request(request: Request, key_param: str = "") -> bool:
+    admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
+    provided = request.headers.get("x-admin-key") or key_param or ""
+    return bool(admin_key and provided and hmac.compare_digest(str(provided), str(admin_key)))
+
+def _supabase_storage_headers(content_type: str):
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": content_type,
+        "x-upsert": "true"
+    }
+
+async def _upload_media_to_supabase(slot_key: str, data_b64: str, mime_type: str):
+    mime_low = str(mime_type or "image/webp").lower().strip()
+    if mime_low not in ALLOWED_IMAGE_MIMES:
+        return None, "Only WebP, PNG, or JPG images are allowed"
+    clean_b64 = str(data_b64 or "").strip()
+    if "," in clean_b64 and clean_b64.startswith("data:image/"):
+        header_part, clean_b64 = clean_b64.split(",", 1)
+        m_part = header_part.split(";")[0].replace("data:", "").lower().strip()
+        if m_part in ALLOWED_IMAGE_MIMES:
+            mime_low = m_part
+    try:
+        raw_bytes = _b64_media.b64decode(clean_b64, validate=True)
+    except Exception:
+        return None, "Invalid image base64 payload"
+    if len(raw_bytes) == 0 or len(raw_bytes) > MAX_MEDIA_BYTES:
+        return None, "Image size must be between 1 byte and 2 MB"
+    ext = ALLOWED_IMAGE_MIMES[mime_low]
+    obj_path = f"{slot_key}_{int(time.time())}.{ext}"
+    upload_url = f"{SUPABASE_URL}/storage/v1/object/{MEDIA_BUCKET}/{obj_path}"
+    async with aiohttp.ClientSession(headers=_supabase_storage_headers(mime_low)) as session:
+        async with session.post(upload_url, data=raw_bytes) as resp:
+            if resp.status not in (200, 201):
+                err_txt = await resp.text()
+                return None, f"Storage upload failed ({resp.status}): {err_txt[:180]}"
+    public_url = f"{SUPABASE_URL}/storage/v1/object/public/{MEDIA_BUCKET}/{obj_path}"
+    return public_url, None
+
+async def _load_site_media(force: bool = False):
+    now = time.time()
+    if not force and _site_media_cache["data"] and (now - _site_media_cache["ts"]) < 60.0:
+        return _site_media_cache["data"]
+    result = {}
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.get(f"{SUPABASE_URL}/rest/v1/site_media?select=slot_key,image_url,title,updated_at") as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if isinstance(rows, list):
+                        for r in rows:
+                            sk = str(r.get("slot_key") or "").strip()
+                            iu = str(r.get("image_url") or "").strip()
+                            if sk and iu:
+                                result[sk] = iu
+    except Exception:
+        pass
+    _site_media_cache["data"] = result
+    _site_media_cache["ts"] = now
+    return result
+
+@app.get("/api/site-media")
+async def api_get_site_media():
+    media = await _load_site_media(force=False)
+    return {"success": True, "media": media}
+
+@app.post("/api/admin/site-media")
+async def api_admin_save_site_media(request: Request):
+    if not _is_valid_admin_request(request):
+        return {"success": False, "error": "Invalid admin key"}
+    try:
+        body = await request.json()
+        slot_key = str(body.get("slotKey") or "").strip()
+        if slot_key not in ALLOWED_MEDIA_SLOTS:
+            return {"success": False, "error": "Invalid slotKey"}
+        title = str(body.get("title") or slot_key).strip()[:120]
+        image_url = str(body.get("imageUrl") or "").strip()
+        image_b64 = str(body.get("imageBase64") or "").strip()
+        mime_type = str(body.get("mimeType") or "image/webp").strip()
+        if image_b64:
+            uploaded_url, err = await _upload_media_to_supabase(slot_key, image_b64, mime_type)
+            if err:
+                return {"success": False, "error": err}
+            image_url = uploaded_url
+        if not image_url or not (image_url.startswith("https://") or image_url.startswith("http://")):
+            return {"success": False, "error": "Provide imageBase64 or a valid https:// imageUrl"}
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.post(f"{SUPABASE_URL}/rest/v1/site_media?on_conflict=slot_key", json={
+                "slot_key": slot_key,
+                "image_url": image_url,
+                "title": title,
+                "updated_at": datetime.now(timezone.utc).isoformat()
+            }) as resp:
+                if resp.status not in (200, 201, 204):
+                    return {"success": False, "error": f"DB save failed ({resp.status})"}
+        _site_media_cache["ts"] = 0.0
+        return {"success": True, "slotKey": slot_key, "imageUrl": image_url}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+@app.delete("/api/admin/site-media/{slot_key}")
+async def api_admin_delete_site_media(slot_key: str, request: Request):
+    if not _is_valid_admin_request(request):
+        return {"success": False, "error": "Invalid admin key"}
+    if slot_key not in ALLOWED_MEDIA_SLOTS:
+        return {"success": False, "error": "Invalid slotKey"}
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            await session.delete(f"{SUPABASE_URL}/rest/v1/site_media?slot_key=eq.{slot_key}")
+        _site_media_cache["ts"] = 0.0
+        return {"success": True, "slotKey": slot_key}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+async def _load_active_eid_campaign(force: bool = False):
+    now = time.time()
+    if not force and (now - _eid_campaign_cache["ts"]) < 30.0:
+        return _eid_campaign_cache["data"]
+    camp = None
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.get(f"{SUPABASE_URL}/rest/v1/eid_campaigns?id=eq.active&is_active=eq.true&limit=1") as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if isinstance(rows, list) and len(rows) > 0:
+                        camp = rows[0]
+    except Exception:
+        pass
+    _eid_campaign_cache["data"] = camp
+    _eid_campaign_cache["ts"] = now
+    return camp
+
+def _calc_eid_reward(camp: dict, next_day_num: int):
+    total_days = int(camp.get("total_days") or 30)
+    daily_start = float(camp.get("daily_start") or 1.0)
+    daily_step = float(camp.get("daily_step") or 1.0)
+    eid1 = float(camp.get("eid_day1") or 50.0)
+    eid2 = float(camp.get("eid_day2") or 30.0)
+    eid3 = float(camp.get("eid_day3") or 20.0)
+    if next_day_num <= 0:
+        return 0.0, "ramzan", "Ramzan Day 1"
+    if next_day_num <= total_days:
+        rew = round(daily_start + (next_day_num - 1) * daily_step, 4)
+        return rew, "ramzan", f"Ramzan Day {next_day_num}/{total_days}"
+    eid_idx = next_day_num - total_days
+    if eid_idx == 1:
+        return round(eid1, 4), "eid", "Eid Day 1 Gift"
+    if eid_idx == 2:
+        return round(eid2, 4), "eid", "Eid Day 2 Gift"
+    if eid_idx == 3:
+        return round(eid3, 4), "eid", "Eid Day 3 Gift"
+    return 0.0, "done", "Completed"
+
+def _eid_total_possible(camp: dict) -> float:
+    n = int(camp.get("total_days") or 30)
+    a = float(camp.get("daily_start") or 1.0)
+    d = float(camp.get("daily_step") or 1.0)
+    ramzan_sum = (n / 2.0) * (2.0 * a + (n - 1) * d)
+    eid_sum = float(camp.get("eid_day1") or 50.0) + float(camp.get("eid_day2") or 30.0) + float(camp.get("eid_day3") or 20.0)
+    return round(ramzan_sum + eid_sum, 4)
+
+async def _load_user_eid_claim(w_lower: str):
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.get(f"{SUPABASE_URL}/rest/v1/eid_claims?wallet=eq.{w_lower}&limit=1") as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if isinstance(rows, list) and len(rows) > 0:
+                        return rows[0]
+    except Exception:
+        pass
+    return None
+
+@app.get("/api/eid/active")
+async def api_get_active_eid(wallet: str = ""):
+    camp = await _load_active_eid_campaign(force=False)
+    if not camp:
+        return {"success": True, "active": False}
+    total_days = int(camp.get("total_days") or 30)
+    max_claims = total_days + 3
+    w_lower = str(wallet or "").lower().strip()
+    claim_day = 0
+    total_claimed = 0.0
+    cooldown_sec = 0
+    campaign_sig = str(camp.get("updated_at") or camp.get("start_date") or camp.get("id") or "active")
+    if w_lower and Web3.is_address(w_lower):
+        row = await _load_user_eid_claim(w_lower)
+        if row and str(row.get("campaign_id") or "") == campaign_sig:
+            claim_day = int(row.get("claim_day") or 0)
+            total_claimed = float(row.get("total_claimed") or 0.0)
+            last_iso = str(row.get("last_claim_at") or "").strip()
+            if last_iso:
+                try:
+                    last_dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                    elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                    if elapsed < 86400:
+                        cooldown_sec = max(0, int(86400 - elapsed))
+                except Exception:
+                    cooldown_sec = 0
+    next_day = claim_day + 1
+    next_reward, phase, phase_label = _calc_eid_reward(camp, next_day)
+    is_finished = claim_day >= max_claims
+    return {
+        "success": True,
+        "active": True,
+        "campaign": {
+            "id": campaign_sig,
+            "title": str(camp.get("title") or "RAMZAN & EID VIP GIFT"),
+            "subtitle": str(camp.get("subtitle") or "Claim Daily SHINE Reward"),
+            "bannerUrl": str(camp.get("banner_url") or ""),
+            "totalDays": total_days,
+            "eidDays": 3,
+            "maxClaims": max_claims,
+            "dailyStart": float(camp.get("daily_start") or 1.0),
+            "dailyStep": float(camp.get("daily_step") or 1.0),
+            "eidDay1": float(camp.get("eid_day1") or 50.0),
+            "eidDay2": float(camp.get("eid_day2") or 30.0),
+            "eidDay3": float(camp.get("eid_day3") or 20.0),
+            "totalPoolPerUser": _eid_total_possible(camp),
+        },
+        "user": {
+            "claimDay": claim_day,
+            "nextDay": next_day if not is_finished else max_claims,
+            "nextReward": next_reward,
+            "phase": phase,
+            "phaseLabel": phase_label,
+            "totalClaimed": round(total_claimed, 4),
+            "cooldownSeconds": cooldown_sec,
+            "isFinished": is_finished,
+            "canClaim": (not is_finished) and (cooldown_sec == 0)
+        }
+    }
+
+@app.post("/api/admin/eid-campaign")
+async def api_admin_save_eid_campaign(request: Request):
+    if not _is_valid_admin_request(request):
+        return {"success": False, "error": "Invalid admin key"}
+    try:
+        body = await request.json()
+        title = str(body.get("title") or "RAMZAN & EID VIP GIFT").strip()[:100]
+        subtitle = str(body.get("subtitle") or "Open Daily Gift Box for SHINE Token").strip()[:160]
+        banner_url = str(body.get("bannerUrl") or "").strip()
+        banner_b64 = str(body.get("bannerBase64") or "").strip()
+        mime_type = str(body.get("mimeType") or "image/webp").strip()
+        if banner_b64:
+            uploaded_url, err = await _upload_media_to_supabase("eid_banner", banner_b64, mime_type)
+            if err:
+                return {"success": False, "error": err}
+            banner_url = uploaded_url
+        reset_claims = bool(body.get("resetClaims", False))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing = await _load_active_eid_campaign(force=True)
+        camp_updated = now_iso if (reset_claims or not existing) else str(existing.get("updated_at") or now_iso)
+        payload = {
+            "id": "active",
+            "title": title,
+            "subtitle": subtitle,
+            "banner_url": banner_url or (str(existing.get("banner_url") or "") if existing else ""),
+            "is_active": True,
+            "total_days": max(1, min(60, int(body.get("totalDays") or 30))),
+            "daily_start": max(0.01, float(body.get("dailyStart") or 1.0)),
+            "daily_step": max(0.0, float(body.get("dailyStep") or 1.0)),
+            "eid_day1": max(0.0, float(body.get("eid_day1") if "eid_day1" in body else body.get("eidDay1") or 50.0)),
+            "eid_day2": max(0.0, float(body.get("eid_day2") if "eid_day2" in body else body.get("eidDay2") or 30.0)),
+            "eid_day3": max(0.0, float(body.get("eid_day3") if "eid_day3" in body else body.get("eidDay3") or 20.0)),
+            "start_date": str(body.get("startDate") or now_iso),
+            "updated_at": camp_updated
+        }
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            async with session.post(f"{SUPABASE_URL}/rest/v1/eid_campaigns?on_conflict=id", json=payload) as resp:
+                if resp.status not in (200, 201, 204):
+                    return {"success": False, "error": f"DB save failed ({resp.status})"}
+        _eid_campaign_cache["ts"] = 0.0
+        return {"success": True, "campaign": payload}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+@app.delete("/api/admin/eid-campaign")
+async def api_admin_delete_eid_campaign(request: Request):
+    if not _is_valid_admin_request(request):
+        return {"success": False, "error": "Invalid admin key"}
+    try:
+        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+            await session.delete(f"{SUPABASE_URL}/rest/v1/eid_campaigns?id=eq.active")
+        _eid_campaign_cache["data"] = None
+        _eid_campaign_cache["ts"] = 0.0
+        return {"success": True, "active": False}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+@app.post("/api/eid/claim")
+async def api_claim_eid_gift(request: Request):
+    try:
+        body = await request.json()
+        wallet = str(body.get("wallet") or "").lower().strip()
+        if not wallet or not Web3.is_address(wallet):
+            return {"success": False, "error": "Valid wallet required"}
+        s_tok = extract_session_token(request) or str(body.get("sessionToken") or "").strip()
+        if REQUIRE_WALLET_AUTH and not verify_wallet_session_token(s_tok, wallet):
+            return {"success": False, "error": "Wallet session signature required"}
+        camp = await _load_active_eid_campaign(force=True)
+        if not camp:
+            return {"success": False, "error": "No active Ramzan/Eid campaign"}
+        total_days = int(camp.get("total_days") or 30)
+        max_claims = total_days + 3
+        campaign_sig = str(camp.get("updated_at") or camp.get("start_date") or camp.get("id") or "active")
+        async with get_airdrop_lock(wallet):
+            row = await _load_user_eid_claim(wallet)
+            claim_day = 0
+            total_claimed = 0.0
+            history = []
+            if row and str(row.get("campaign_id") or "") == campaign_sig:
+                claim_day = int(row.get("claim_day") or 0)
+                total_claimed = float(row.get("total_claimed") or 0.0)
+                hist_raw = row.get("history")
+                history = hist_raw if isinstance(hist_raw, list) else []
+                last_iso = str(row.get("last_claim_at") or "").strip()
+                if last_iso:
+                    try:
+                        last_dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                        elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                        if elapsed < 86400:
+                            rem = int(86400 - elapsed)
+                            return {"success": False, "error": "Already claimed. Please wait for 24h cooldown.", "cooldownSeconds": rem}
+                    except Exception:
+                        pass
+            if claim_day >= max_claims:
+                return {"success": False, "error": "All Ramzan & Eid gifts already claimed!"}
+            next_day = claim_day + 1
+            reward, phase, phase_label = _calc_eid_reward(camp, next_day)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            new_total = round(total_claimed + reward, 4)
+            history.insert(0, {"day": next_day, "label": phase_label, "amount": reward, "ts": now_iso})
+            claim_payload = {
+                "wallet": wallet,
+                "campaign_id": campaign_sig,
+                "claim_day": next_day,
+                "total_claimed": new_total,
+                "last_claim_at": now_iso,
+                "history": history[:40]
+            }
+            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
+                async with session.post(f"{SUPABASE_URL}/rest/v1/eid_claims?on_conflict=wallet", json=claim_payload) as resp:
+                    if resp.status not in (200, 201, 204):
+                        return {"success": False, "error": "Could not record claim"}
+            user_obj = await get_airdrop_data(wallet)
+            user_obj["shineBalance"] = round(float(user_obj.get("shineBalance", 0.0)) + reward, 4)
+            orders = user_obj.get("ordersHistory")
+            if not isinstance(orders, list):
+                orders = []
+            orders.insert(0, {
+                "id": f"EID_{next_day}_{int(time.time())}",
+                "type": "EID_GIFT",
+                "name": phase_label,
+                "amount": reward,
+                "qty": 1,
+                "price": reward,
+                "status": "CREDITED",
+                "ts": now_iso
+            })
+            user_obj["ordersHistory"] = orders[:100]
+            await persist_airdrop_user(wallet, user_obj)
+            next_after_rew, _, next_after_label = _calc_eid_reward(camp, next_day + 1)
+            return {
+                "success": True,
+                "reward": reward,
+                "claimDay": next_day,
+                "phaseLabel": phase_label,
+                "newShineBalance": user_obj["shineBalance"],
+                "totalClaimed": new_total,
+                "cooldownSeconds": 86400,
+                "nextDay": min(max_claims, next_day + 1),
+                "nextReward": next_after_rew,
+                "nextPhaseLabel": next_after_label,
+                "isFinished": next_day >= max_claims
+            }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+# === SHINE_MEDIA_AND_EID_SYSTEM_END ===
+
 @app.get("/api/admin/reset-fresh-contract")
 async def reset_fresh_contract_state(request: Request, key: str = ""):
     admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
